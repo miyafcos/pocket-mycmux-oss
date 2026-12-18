@@ -12,12 +12,17 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
-from zoneinfo import ZoneInfo
 
-JST = ZoneInfo("Asia/Tokyo")
+try:
+    from zoneinfo import ZoneInfo
+
+    JST = ZoneInfo("Asia/Tokyo")
+except Exception:  # ZoneInfoNotFoundError / ImportError: no tz database (embeddable Python)
+    # Japan has no daylight saving, so a fixed offset gives the same answers.
+    JST = timezone(timedelta(hours=9), "JST")
 SSL_CONTEXT = ssl.create_default_context()
 CACHE_SECONDS = 45.0
 HTTP_TIMEOUT = 18.0

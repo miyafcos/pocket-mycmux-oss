@@ -14,7 +14,16 @@ from typing import Any
 
 from quota_vault import _atomic_write
 
-MYCMUX_DATA = Path.home() / "AppData" / "Roaming" / "com.miyazaki.mycmux"
+def _mycmux_data(platform: str = sys.platform) -> Path:
+    """Where mycmux keeps its app data on this OS (the folder the app itself uses)."""
+    if platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "com.miyazaki.mycmux"
+    if platform == "win32":
+        return Path.home() / "AppData" / "Roaming" / "com.miyazaki.mycmux"
+    return Path.home() / ".local" / "share" / "com.miyazaki.mycmux"
+
+
+MYCMUX_DATA = _mycmux_data()
 SNAPSHOT_DIR = MYCMUX_DATA / "cli_account_snapshots"
 REGISTRY = MYCMUX_DATA / "cli_accounts.json"
 CLI = Path(__file__).resolve().parent / "scripts" / "mycmux_agent_cli_v088.py"

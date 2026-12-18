@@ -107,6 +107,13 @@ def resolve_state_dir(argv: list[str] | None = None, environ: Any = None) -> Pat
 #: included).
 STATE_DIR = resolve_state_dir()
 
+# The login snapshots follow --state-dir too: beside server.py may be a folder
+# the server cannot write to (an installed app). With no override this is the
+# folder it always used.
+import quota_vault  # noqa: E402
+
+quota_vault.DEFAULT_VAULT = STATE_DIR / "quota-accounts.json"
+
 # The files that make the app. A build is what these bytes are, not a number
 # anyone remembers to raise: the cache version was bumped by hand five times in
 # one night and there was still no way to say which of them a phone was
@@ -801,10 +808,10 @@ HTTP_ORDINARY_CONCURRENT = 48
 HTTP_MAX_CONCURRENT = TALK_WAIT_GLOBAL + HTTP_ORDINARY_CONCURRENT
 #: One line per request: when, what, how long, how big, which kind of client.
 #: Never the query string or the body (260916-pocket-feel-server).
-ACCESS_LOG_PATH = ROOT / "_state" / "access.jsonl"
+ACCESS_LOG_PATH = STATE_DIR / "access.jsonl"
 ACCESS_LOG_MAX_BYTES = 5 * 1024 * 1024
 #: The phone's own measurements, one event per line, same rotation.
-METRICS_LOG_PATH = ROOT / "_state" / "metrics.jsonl"
+METRICS_LOG_PATH = STATE_DIR / "metrics.jsonl"
 METRICS_LOG_MAX_BYTES = 5 * 1024 * 1024
 METRICS_MAX_BODY_BYTES = 64 * 1024
 METRICS_MAX_EVENTS = 500
@@ -13698,7 +13705,17 @@ class PocketHandler(BaseHTTPRequestHandler):
                 r"(?:127\.0\.0\.1|localhost|\[::1\])(?::[0-9]{1,5})?",
                 hosts[0], re.IGNORECASE,
             ) is not None
-            allowed = self.client_address[0] in {"127.0.0.1", "::1"} and local_host
+            # `tailscale serve` keeps the client's own Host header and adds the
+            # proxy headers below to every request it relays (and sets no login
+            # header for a tagged machine or a Funnel visitor). So a request
+            # that carries them came over the network, whatever Host it claims.
+            relayed = any(
+                self.headers.get(name) is not None
+                for name in ("X-Forwarded-Proto", "X-Forwarded-For", "X-Forwarded-Host",
+                             "Forwarded", "Tailscale-Funnel-Request")
+            )
+            allowed = (self.client_address[0] in {"127.0.0.1", "::1"}
+                       and local_host and not relayed)
         if not allowed:
             self._identity_reject = "identityUnavailable" if own_login is None else "notAllowed"
             self._send_json(403, {"error": "notAllowed", "you": {"login": login}})

@@ -8,6 +8,8 @@ database made unavailable on every OS, and an empty home folder.
 
 from __future__ import annotations
 
+import contextlib
+import http.client
 import json
 import os
 import socket
@@ -29,6 +31,18 @@ runpy.run_path(root + "/server.py", run_name="__main__")
 """
 
 
+def server_folder_listing() -> dict[str, tuple[int, int]]:
+    """Every file under the server folder with its size and mtime (byte-code
+    folders left out). Taken before and after a run: nothing may appear or change."""
+    listing: dict[str, tuple[int, int]] = {}
+    for path in ROOT.rglob("*"):
+        if "__pycache__" in path.parts or ".pytest_cache" in path.parts or not path.is_file():
+            continue
+        stat = path.stat()
+        listing[path.relative_to(ROOT).as_posix()] = (stat.st_size, stat.st_mtime_ns)
+    return listing
+
+
 def free_port() -> int:
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -40,17 +54,15 @@ def get(port: int, path: str):
         return response.status, response.read()
 
 
-def test_the_real_server_starts_without_site_tzdata_or_the_script_folder(tmp_path: Path) -> None:
+@contextlib.contextmanager
+def running_server(tmp_path: Path):
+    """The real server on a free port, started the bundle's way. Yields
+    (port, state_folder); the process is ended afterwards."""
     state = tmp_path / "state"
     home = tmp_path / "home"
     state.mkdir()
     home.mkdir()
     port = free_port()
-    before = {
-        name: (ROOT / "_state" / name).stat().st_mtime_ns
-        for name in ("access.jsonl", "metrics.jsonl", "quota-accounts.json")
-        if (ROOT / "_state" / name).exists()
-    }
     env = {
         key: value
         for key, value in os.environ.items()
@@ -58,7 +70,7 @@ def test_the_real_server_starts_without_site_tzdata_or_the_script_folder(tmp_pat
     }
     env.update(USERPROFILE=str(home), HOME=str(home), PYTHONDONTWRITEBYTECODE="1", MYCMUX_RUNTIME_DIR=str(home / ".mycmux"))
     process = subprocess.Popen(
-        [sys.executable, "-I", "-S", "-X", "utf8", "-c", LAUNCHER, str(ROOT), str(state), str(port)],
+        [sys.executable, "-I", "-S", "-B", "-X", "utf8", "-c", LAUNCHER, str(ROOT), str(state), str(port)],
         env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
@@ -68,32 +80,17 @@ def test_the_real_server_starts_without_site_tzdata_or_the_script_folder(tmp_pat
     )
     try:
         deadline = time.monotonic() + 40
-        hello = None
-        while time.monotonic() < deadline:
+        while True:
             if process.poll() is not None:
                 raise AssertionError("server exited early:\n" + (process.stdout.read() if process.stdout else ""))
             try:
-                status, body = get(port, "/pocket/api/hello")
-                hello = (status, json.loads(body))
+                get(port, "/pocket/api/hello")
                 break
             except OSError:
+                if time.monotonic() > deadline:
+                    raise AssertionError("hello never answered")
                 time.sleep(0.3)
-        assert hello is not None, "hello never answered"
-        assert hello[0] == 200
-        assert hello[1]["app"] == "pocket-mycmux"
-        # Pages that use the time zone must answer too.
-        assert get(port, "/pocket/api/health")[0] == 200
-        # Request logs go under --state-dir, nothing under the server folder.
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline and not (state / "access.jsonl").exists():
-            time.sleep(0.2)
-        assert (state / "access.jsonl").exists()
-        after = {
-            name: (ROOT / "_state" / name).stat().st_mtime_ns
-            for name in before
-            if (ROOT / "_state" / name).exists()
-        }
-        assert after == before, "wrote beside server.py instead of --state-dir"
+        yield port, state
     finally:
         process.terminate()
         try:
@@ -101,6 +98,45 @@ def test_the_real_server_starts_without_site_tzdata_or_the_script_folder(tmp_pat
         except subprocess.TimeoutExpired:
             process.kill()
             process.wait()
+
+
+def test_the_real_server_starts_without_site_tzdata_or_the_script_folder(tmp_path: Path) -> None:
+    before = server_folder_listing()
+    with running_server(tmp_path) as (port, state):
+        status, body = get(port, "/pocket/api/hello")
+        assert status == 200
+        assert json.loads(body)["app"] == "pocket-mycmux"
+        # Pages that use the time zone must answer too.
+        assert get(port, "/pocket/api/health")[0] == 200
+        # Request logs go under --state-dir, nothing under the server folder.
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and not (state / "access.jsonl").exists():
+            time.sleep(0.2)
+        assert (state / "access.jsonl").exists()
+    assert server_folder_listing() == before, "wrote into the server folder instead of --state-dir"
+
+
+def request_with(port: int, headers: list[tuple[str, str]], path: str = "/pocket/api/health") -> int:
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        connection.putrequest("GET", path, skip_host=True, skip_accept_encoding=True)
+        for name, value in headers:
+            connection.putheader(name, value)
+        connection.endheaders()
+        return connection.getresponse().status
+    finally:
+        connection.close()
+
+
+def test_a_relayed_request_that_claims_a_local_host_is_refused(tmp_path: Path) -> None:
+    # `tailscale serve` keeps the Host the client wrote and adds the forwarding
+    # headers to everything it relays; a machine with no login header (a tagged
+    # one) could otherwise pass as "local" by writing Host: 127.0.0.1.
+    with running_server(tmp_path) as (port, _state):
+        assert request_with(port, [("Host", "127.0.0.1")]) == 200
+        for name in ("X-Forwarded-Proto", "X-Forwarded-For", "X-Forwarded-Host", "Forwarded", "Tailscale-Funnel-Request"):
+            assert request_with(port, [("Host", "127.0.0.1"), (name, "https")]) == 403, name
+        assert request_with(port, [("Host", "evil.example.test")]) == 403
 
 
 def test_quota_times_fall_back_to_a_fixed_offset_without_a_tz_database() -> None:

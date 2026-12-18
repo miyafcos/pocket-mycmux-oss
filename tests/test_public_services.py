@@ -80,7 +80,7 @@ def test_bind_failure_stops_only_created_services() -> None:
 def test_unconfigured_ask_bridge_has_no_process_or_file_access() -> None:
     namespace = extracted_functions({"ask_support", "run_answer_ask"}, {"ASK_BRIDGE_DIR": None})
     assert namespace["ask_support"]() is None
-    assert namespace["run_answer_ask"]("synthetic-session", {}) == ("notStarted", "")
+    assert namespace["run_answer_ask"]("synthetic-session", {}, "synthetic-fingerprint", {}) == ("notStarted", "", "none", "", None, False)
 
 
 def test_constructor_validates_features_before_constructing_services() -> None:

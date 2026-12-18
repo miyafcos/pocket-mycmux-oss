@@ -5,6 +5,7 @@ Local adaptations: ASCII error codes, no auth retries, and stoppable thread IO.
 """
 from __future__ import annotations
 
+import copy
 import json
 import os
 import socket
@@ -201,6 +202,8 @@ class FeedState:
             status = frame.get("status")
             if isinstance(session_id, str) and isinstance(status, dict):
                 self.sessions[session_id] = status
+            elif isinstance(session_id, str):
+                self.sessions.pop(session_id, None)
             self.seq = self._sequence(frame.get("seq"), self.seq)
             self.server_epoch = frame.get("server_epoch") or self.server_epoch
         elif event == "status.resync_required":
@@ -241,6 +244,12 @@ class StatusFeedThread(threading.Thread):
                  "last_frame_at": self.state.last_frame_at,
                  "connected_since": self.connected_since, "error": self.last_error},
             )
+
+    def push_snapshot(self) -> tuple[bool, dict[str, dict[str, Any]], Any]:
+        """Projected canonical status; ui_state never substitutes for attention."""
+        with self._lock:
+            return (self.connected and self.state.has_snapshot, copy.deepcopy(self.state.sessions),
+                    (self.state.server_epoch, self.connected_since))
 
     def run(self) -> None:
         delay = FEED_RECONNECT_MIN_SECONDS

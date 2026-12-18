@@ -5,6 +5,7 @@ readers take immutable published snapshots; disk work never holds their lock.
 """
 from __future__ import annotations
 
+import contextlib
 import copy
 import hashlib
 import json
@@ -83,13 +84,51 @@ def spec_heading(text: str) -> str:
     return ""
 
 
+TAB_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
+
+
+def ledger_tab(row: dict) -> str:
+    """Session-dispatch rows name their tab directly or only inside the PTY session id."""
+    if row.get("tab_id"):
+        return str(row["tab_id"])
+    match = TAB_UUID.search(str(row.get("tab_session_id") or ""))
+    return match.group(0) if match else ""
+
+
 class DispatchIndex:
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, spawn_notes: Path | None = None):
         self.root = root
         self.signature = None
         self.by_tab: dict[str, dict] = {}
         self.by_slug: dict[str, dict] = {}
         self.specs: dict[str, tuple[Any, str]] = {}
+        # `mycmux_agent_cli.py spawn|spawn-tab` notes the opener of each tab it
+        # opens, so seats spawned without session-dispatch still fold under it.
+        self.spawn_notes = spawn_notes
+        self.notes_signature = None
+        self.spawn_parents: dict[str, str] = {}
+
+    def refresh_spawn_notes(self):
+        if self.spawn_notes is None:
+            return
+        signature = self.stamp(self.spawn_notes)
+        if signature == self.notes_signature:
+            return
+        parents = {}
+        if signature is not None:
+            try:
+                # A stray non-UTF-8 byte from another writer must not stall every pass.
+                with self.spawn_notes.open(encoding="utf-8", errors="replace") as handle:
+                    for line in handle:
+                        try:
+                            row = json.loads(line)
+                        except ValueError:
+                            continue
+                        if isinstance(row, dict) and row.get("tab_id") and row.get("parent_tab_id"):
+                            parents[str(row["tab_id"])] = str(row["parent_tab_id"])
+            except OSError:
+                return
+        self.spawn_parents, self.notes_signature = parents, signature
 
     @staticmethod
     def stamp(path: Path):
@@ -100,6 +139,7 @@ class DispatchIndex:
             return None
 
     def refresh(self):
+        self.refresh_spawn_notes()
         path = self.root / "ledger.jsonl"
         signature = self.stamp(path)
         if signature == self.signature:
@@ -107,7 +147,7 @@ class DispatchIndex:
         tabs, slugs = {}, {}
         if signature is not None:
             try:
-                with path.open(encoding="utf-8") as handle:
+                with path.open(encoding="utf-8", errors="replace") as handle:
                     for line in handle:
                         try:
                             row = json.loads(line)
@@ -115,8 +155,16 @@ class DispatchIndex:
                             continue
                         if not isinstance(row, dict):
                             continue
-                        if row.get("tab_id"):
-                            tabs[str(row["tab_id"])] = row
+                        key = ledger_tab(row)
+                        if key:
+                            # A later status row of the same job may omit the parent
+                            # an earlier row gave; keep it. A different job reusing
+                            # the tab, or an explicit null, does not inherit it.
+                            earlier = tabs.get(key)
+                            if (earlier and earlier.get("parent_tab_id") and "parent_tab_id" not in row
+                                    and earlier.get("slug") == row.get("slug")):
+                                row = {**row, "parent_tab_id": earlier["parent_tab_id"]}
+                            tabs[key] = row
                         if row.get("slug"):
                             slugs[str(row["slug"])] = row
             except OSError:
@@ -160,6 +208,12 @@ class DispatchIndex:
         parents = {key: tab for key, tab in live.items() if not is_file(tab)
                    and tab.get("processStatusReason") != "no_live_pty_session"
                    and tab.get("status") != "stopped" and tab.get("lifecycle") != "declared"}
+        # A stopped opener is still listed, so its stopped workers fold under it
+        # (2026-12-10: background seats sit under their parent, opened on demand).
+        # A seat that is still running never folds under a stopped one, so a
+        # live mothership or a moving worker stays in sight.
+        resting = {key: tab for key, tab in live.items() if not is_file(tab)
+                   and tab.get("lifecycle") != "declared" and key not in parents}
         labels = {str(tab.get("label") or tab.get("title")): key for key, tab in parents.items()}
         result, directories = {}, {}
         for key, tab in live.items():
@@ -167,8 +221,10 @@ class DispatchIndex:
             parent = row.get("parent_tab_id")
             if not parent:
                 owner = row.get("owner")
-                parent = labels.get(owner) or self.by_slug.get(owner, {}).get("tab_id")
-            if parent not in parents or parent == key:
+                parent = labels.get(owner) or ledger_tab(self.by_slug.get(owner, {})) or None
+            if not parent:
+                parent = self.spawn_parents.get(key)
+            if parent == key or not (parent in parents or (parent in resting and key in resting)):
                 parent = None
             name = str(tab.get("display_name") or tab.get("displayName") or "").strip()
             canonical_name = bool(name)
@@ -440,10 +496,15 @@ class SeatActivity:
                  lines: Callable, transcript: Callable, titles: Callable,
                  *, clock: Callable = time.time, log: Callable = lambda message: None,
                  first_request: Callable | None = None,
-                 monotonic: Callable = time.monotonic):
+                 monotonic: Callable = time.monotonic,
+                 scope: Callable = contextlib.nullcontext,
+                 spawn_notes: Path | None = None):
         self.state_dir, self.clock, self.log = state_dir, clock, log
         self.monotonic = monotonic
-        self.dispatch = DispatchIndex(dispatch_root)
+        # Wraps one whole refresh pass (the server shares one transcript
+        # folder listing across the pass).
+        self.scope = scope
+        self.dispatch = DispatchIndex(dispatch_root, spawn_notes)
         self.overview_loader, self.lines_loader = overview, lines
         self.transcript, self.titles = transcript, titles
         self.first_request = first_request
@@ -455,6 +516,7 @@ class SeatActivity:
         self._last_request = None
         self.thread: threading.Thread | None = None
         self.ready = False
+        self._snapshot_generation = 0
         self.refreshes = 0
         self.last_error = None
         self._overview = {"workspaces": [], "bridgeCounts": {"w": 0, "p": 0, "t": 0},
@@ -525,6 +587,13 @@ class SeatActivity:
             except OSError as exc:
                 self.log("seat_activity " + type(exc).__name__)
 
+    def invalidate_snapshots(self) -> None:
+        """Discard prepared reads without waiting for IO in an active refresh."""
+        with self._guard:
+            self._snapshot_generation += 1
+            self.ready = False
+        self._wake.set()
+
     def snapshot(self, name: str) -> dict:
         with self._guard:
             value = self._overview if name == "overview" else self._lines
@@ -569,10 +638,12 @@ class SeatActivity:
                     self._overview, self._grouped = overview, grouped
 
     def refresh_once(self):
-        with self._refresh_guard:
+        with self._refresh_guard, self.scope():
             self._refresh()
 
     def _refresh(self):
+        with self._guard:
+            generation = self._snapshot_generation
         now = int(self.clock() * 1000)
         if not self._loaded:
             try:
@@ -607,6 +678,15 @@ class SeatActivity:
             if target is None:
                 continue
             key, session_id, agent = target
+            if agent == "agy":
+                recent = lines["lines"].get(key, {})
+                at = recent.get("turnEndedAt")
+                if type(at) is int and at >= now - DAY_MS:
+                    event_id = hashlib.sha256(f"{key}|{session_id}|{at}".encode()).hexdigest()[:32]
+                    self._events[event_id] = {"id": event_id, "at": at, "kind": "done",
+                        "text": recent.get("text", ""), "tabIds": [identity],
+                        "rootTabId": tab["rootTabId"], "role": tab["role"]}
+                continue
             path = self.transcript(session_id, agent)
             if path is None:
                 continue
@@ -645,24 +725,26 @@ class SeatActivity:
                 group["roles"][tab_id] = event["role"]
         grouped_rows = sorted(grouped.values(), key=lambda row: (-row["at"], row["id"]))
         with self._guard:
-            # A POST may have completed while transcripts were being observed.
-            # Apply its current role to the new snapshot before publishing it.
-            for tab in tabs:
-                key = tab.get("tabId")
-                if key in automatic_roles:
-                    tab["role"] = self.roles.get(key, automatic_roles[key])
-            for event in grouped_rows:
-                for key in event["tabIds"]:
+            # Discard only publication; observed events and cursors still need saving.
+            if generation == self._snapshot_generation:
+                # A POST may have completed while transcripts were being observed.
+                # Apply its current role to the new snapshot before publishing it.
+                for tab in tabs:
+                    key = tab.get("tabId")
                     if key in automatic_roles:
-                        event["roles"][key] = self.roles.get(key, automatic_roles[key])
-                event["role"] = event["roles"][event["tabIds"][0]]
-            self._automatic_roles = automatic_roles
-            self._overview, self._lines, self._grouped = overview, lines, grouped_rows
-            self._activity_generated_at = self.generated_at()
-            self.ready = True
-            self.refreshes += 1
+                        tab["role"] = self.roles.get(key, automatic_roles[key])
+                for event in grouped_rows:
+                    for key in event["tabIds"]:
+                        if key in automatic_roles:
+                            event["roles"][key] = self.roles.get(key, automatic_roles[key])
+                    event["role"] = event["roles"][event["tabIds"][0]]
+                self._automatic_roles = automatic_roles
+                self._overview, self._lines, self._grouped = overview, lines, grouped_rows
+                self._activity_generated_at = self.generated_at()
+                self.ready = True
+                self.refreshes += 1
         self._pending_state = {"events": list(self._events.values()),
-                               "observers": {key: observer.state for key, observer in self._observers.items()}}
+                               "observers": {key: dict(observer.state) for key, observer in self._observers.items()}}
         self._persist()
         self._saved = {}
 
@@ -688,7 +770,7 @@ def line_target(tab: dict) -> tuple[str, str, str] | None:
     if tab.get("claudeSessionId"):
         value = tab["claudeSessionId"]
         return value, value, "claude"
-    if (tab.get("agent") == "codex" and tab.get("linkable") is not False
+    if (tab.get("agent") in {"agy", "codex"} and tab.get("linkable") is not False
             and tab.get("agentSessionId") and tab.get("terminalSessionId")):
-        return "term:" + tab["terminalSessionId"], tab["agentSessionId"], "codex"
+        return "term:" + tab["terminalSessionId"], tab["agentSessionId"], tab["agent"]
     return None

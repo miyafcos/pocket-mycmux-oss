@@ -652,7 +652,7 @@ svg {
 
 .launch-kind-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: var(--space-2);
 }
 
@@ -676,9 +676,17 @@ svg {
   color: var(--accent-label);
 }
 
-.launch-kind-card svg {
+.launch-kind-card svg,
+.launch-kind-icon {
   width: 24px;
   height: 24px;
+}
+
+.launch-kind-icon {
+  display: grid;
+  place-items: center;
+  font-size: var(--text-caption);
+  font-weight: 600;
 }
 
 .launch-kind-label {
@@ -2361,6 +2369,8 @@ body:has(#app > .talk-screen) { background: var(--composer-bg); }
   color: var(--primary-on);
   place-items: center;
 }
+
+.talk-interrupt[hidden] { display: none; }
 
 .attach-button {
   display: grid;
@@ -5456,6 +5466,28 @@ button, summary, select, input:not([type="hidden"]), textarea,
 .ask-option-body { display: flex; min-width: 0; flex: 1; flex-direction: column; gap: var(--space-1); }
 .ask-option-label { line-height: 1.4; overflow-wrap: anywhere; }
 .ask-option-description { color: var(--subdued); font-size: var(--text-meta); line-height: 1.4; overflow-wrap: anywhere; }
+/* The field of the free-input row sits right under it, grows with the text and then scrolls. */
+.ask-free { display: flex; flex-direction: column; gap: var(--space-1); }
+.ask-free[hidden] { display: none; }
+.ask-free-input {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 44px;
+  max-height: calc(8 * var(--space-5));
+  resize: none;
+  overflow-y: auto;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--line-control);
+  border-radius: var(--radius-surface);
+  background: var(--card);
+  color: var(--text);
+  font-family: inherit;
+  font-size: var(--text-body);
+  font-weight: 400;
+  line-height: 1.4;
+}
+.ask-free-hint { margin: 0; color: var(--muted); font-size: var(--text-caption); line-height: 1.4; }
 .ask-review { display: flex; flex-direction: column; gap: var(--space-2); margin: 0; }
 .ask-review-row { display: flex; flex-direction: column; gap: var(--space-1); }
 .ask-review-question { color: var(--muted); font-size: var(--text-caption); line-height: 1.4; overflow-wrap: anywhere; }

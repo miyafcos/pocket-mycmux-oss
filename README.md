@@ -6,6 +6,10 @@ iPhoneからmycmuxの作業状況を確認し、会話や操作を手元のPCへ
 
 English: A local server and PWA for viewing and interacting with mycmux sessions from an iPhone over a trusted private network. This is a developer source preview, not a public Internet service. Mail and research integrations are unavailable in this distribution.
 
+## この版について
+
+非公開版 pocket-mycmux の 5f0c193 (2026-12-14) に基づく 2026-12-18 時点のソースです。公開に向けて、作者の接続先・個人のフォルダ・メールとリサーチの業務連携・実データを外しています。iPhoneのネイティブアプリは、対になる [pocket-ios-oss](https://github.com/miyafcos/pocket-ios-oss) (非公開版 pocket-ios の 87b87d9、2026-12-15 に基づく 2026-12-18 時点の版) です。どちらもソースの公開であり、ビルド済みアプリや配布サービスではありません。
+
 ## 必要な環境
 
 Python 3.12、利用者自身のmycmux、Tailscaleを想定しています。Python標準ライブラリを中心に構成していますが、Windowsでは `zoneinfo` 用の時刻データが必要です。`ZoneInfoNotFoundError` が出る環境にはPythonの `tzdata` パッケージを別途用意してください。テストにはpytestが必要です。
@@ -36,6 +40,10 @@ python server.py --state-dir "C:/Users/example/PocketState" --port 8994
 
 終了は起動端末でCtrl+Cです。既存の状態フォルダを試験に流用しないでください。状態フォルダには端末登録、会話の予約、アップロード、操作ログ等が入るので、Gitへ含めません。
 
+## プッシュ通知 (任意・既定は無効)
+
+承認や質問で止まった席をiPhoneへ知らせる `push_service.py` を含みます。設定ファイル (`~/.pocket-push/config.json`、または `POCKET_PUSH_CONFIG` のパス) が無い限り、通知は送られず、Appleのサーバーへも接続しません。使う場合は、利用者自身のApple Developer Programで作ったAPNsの鍵 (`.p8`) と `teamId`・`keyId`・`keyPath`・`topic` を書きます。鍵はリポジトリへ入れないでください。`topic` の既定値 `dev.miyazaki.pocket` は作者のiPhoneアプリのbundle IDで、自分でビルドしたアプリには自分のbundle IDを指定します。通知の本文はAppleの通知サーバーを通ります。送信にはPythonの `httpx`・`h2`・`cryptography` が必要で、同梱していません。この経路の実機での配信は、この公開版では確認していません。
+
 ## 公開版で外した連携
 
 メールとリサーチの業務向け文面・外部スクリプトは同梱していません。この2機能は既定で無効です。`true` を指定するとサービス生成前にエラーとなり、保存済みメール・リサーチジョブを読み込んだり再開したりしません。関連実装は拡張の参考として残していますが、この配布版では利用できません。
@@ -52,6 +60,8 @@ python server.py --state-dir "C:/Users/example/PocketState" --port 8994
 python -m pytest --noconftest -p no:cacheprovider tests/ -q
 node tests/test_public_hub.mjs
 ```
+
+2026-12-18の更新時 (元は pocket-mycmux 5f0c193) には、上のpytest (31件) とNodeの試験が通ることに加え、全 `.py` の構文確認、空のhomeと状態フォルダでの `server.py`・`push_service.py`・`desk_view.py`・`agy_*.py` のimport確認 (サーバーは起動していません)、作業ツリー全体の秘密・個人名・私的な接続先の正規表現走査 (ヒット全件を確認し、鍵・token値・実在のホスト名・IP・メール・個人パスが無いことを確認) を行いました。一方、更新版ではサーバーの起動と終了、実際のAPI呼び出し、iPhoneアプリとのペアリング、APNsの実配信、macOSでの動作は確認していません。
 
 公開準備時にはこれらの試験に加え、人工のhome・Tailscale応答、実通信と実プロセス起動の遮断下で、loopbackの空きポートへの起動と終了を確認しました。メール・リサーチサービスが生成されないことも確認しています。これは全API、認証、CSRF、実機ペアリング、アカウント切替の完全な監査ではありません。
 

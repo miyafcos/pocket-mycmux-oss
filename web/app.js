@@ -527,6 +527,7 @@ let activeAskCard = null;
 const ASK_POLL_MS = 3000;
 // answer-ask takes one observed step per key; a multiSelect is several.
 const ASK_POST_TIMEOUT_MS = 45000;
+const AGY_SEND_TIMEOUT_MS = 28000;
 const SCROLL_PREFIX = "pocket-scroll:";
 
 function savedScroll(key = activeRouteHash) {
@@ -666,6 +667,9 @@ const ICON_SHAPES = {
   ],
   send: [
     ["path", { d: "M3 11l18-8-8 18-2-8-8-2z" }],
+  ],
+  stop: [
+    ["rect", { x: "7", y: "7", width: "10", height: "10", rx: "1" }],
   ],
   image: [
     ["rect", { x: "3", y: "4", width: "18", height: "16", rx: "2" }],
@@ -1007,7 +1011,7 @@ function startPolling(callback, interval) {
 
 // Keep manual refresh/resume available, but replace its periodic timer while
 // the server holds a transcript wait. Old or failing servers resume that timer.
-function startTalkWait(sessionId, initialCursor, receive) {
+function startTalkWait(sessionId, initialCursor, receive, viewState) {
   talkWaitActive = true;
   if (pollTimer !== null) window.clearTimeout(pollTimer);
   pollTimer = null;
@@ -1025,6 +1029,8 @@ function startTalkWait(sessionId, initialCursor, receive) {
     const started = performance.now();
     const pending = { generation, startedAt: Date.now() };
     talkWaitPending = pending;
+    const requestView = viewState?.();
+    if (requestView?.agy) cursor = requestView.cursor;
     try {
       const query = new URLSearchParams({ timeout: "25" });
       if (cursor !== null) query.set("cursor", String(cursor));
@@ -1037,18 +1043,30 @@ function startTalkWait(sessionId, initialCursor, receive) {
         throw new Error("talkWait:unsupported");
       }
       if (!current() || signal.aborted) return;
+      const latest = viewState?.();
+      if (requestView && (requestView.agy || latest.agy || data.agent === "agy") &&
+          (requestView.revision !== latest.revision || requestView.identity !== latest.identity)) {
+        cursor = latest.cursor;
+        return;
+      }
       const next = maxTranscriptCursor(data.events);
+      const agyState = data.agent === "agy" && !data.retryAfterMs && data.pane;
+      if (agyState && data.source === "terminal") {
+        receive(data);
+        throw new Error("talkWait:terminal");
+      }
       if ((data.changed && (next === null || (cursor !== null && next <= cursor))) ||
-          (!data.changed && performance.now() - started < 1000)) {
+          (!data.changed && !agyState && performance.now() - started < 1000)) {
         // An absent transcript or a saturated wait pool answers immediately.
         // Poll normally instead of spinning an empty long-poll loop.
+        if (requestView?.agy) receive(data);
         throw new Error("talkWait:noProgress");
       }
       if (next !== null) cursor = next;
       // A valid primary transcript response is fresh even when no row changed.
       connectionLastSuccess = Date.now();
       renderConnection();
-      receive(data);
+      if (receive(data) === false) throw new Error("talkWait:targetChanged");
     } catch (error) {
       if (current() && !lifecycleAbort && !document.hidden && !pageHidden) {
         supported = false;
@@ -2178,10 +2196,12 @@ async function mutationHeaders() {
   };
 }
 
-async function postJson(url, value, options = {}) {
+async function postJson(url, value, { idempotencyKey, ...options } = {}) {
+  const headers = await mutationHeaders();
+  if (idempotencyKey) headers["Idempotency-Key"] = idempotencyKey;
   return requestJson(url, {
     method: "POST",
-    headers: await mutationHeaders(),
+    headers,
     body: JSON.stringify(value),
     ...options,
   });
@@ -2214,7 +2234,11 @@ function avatar(value, className = "avatar") {
 }
 
 function validAgent(value) {
-  return ["claude", "codex"].includes(value) ? value : "none";
+  return ["claude", "codex", "agy"].includes(value) ? value : "none";
+}
+
+function terminalTalkAgent(agent) {
+  return agent === "codex" || agent === "agy";
 }
 
 function agentLabel(agent) {
@@ -2225,6 +2249,7 @@ function agentLabel(agent) {
   if (normalized === "codex") {
     return stringFor("launchCodex");
   }
+  if (normalized === "agy") return stringFor("tabAgentAgy");
   return "";
 }
 
@@ -2232,7 +2257,8 @@ function agentAvatar(agent, className = "agent-avatar") {
   const normalized = validAgent(agent);
   const mark = node("span", `${className} agent-${normalized}`);
   mark.setAttribute("aria-hidden", "true");
-  mark.append(svgIcon(normalized === "none" ? "shell" : normalized));
+  if (normalized === "agy") mark.textContent = stringFor("tabAgentAgyMark");
+  else mark.append(svgIcon(normalized === "none" ? "shell" : normalized));
   return mark;
 }
 
@@ -2250,6 +2276,8 @@ const ROW_AGENT_CLIENTS = new Map([
   ["claude-handoff", "quotaCc"],
   ["codex", "quotaCx"],
   ["codex-handoff", "quotaCx"],
+  ["agy", "tabAgentAgyMark"],
+  ["antigravity", "tabAgentAgyMark"],
 ]);
 const ROW_AGENT_WORDS = new Map([["grok", "G"]]);
 
@@ -2259,6 +2287,8 @@ const AGENT_KIND_NAMES = {
   "codex": "launchCodex",
   "claude-codex": "tabAgentClaudeCodex",
   "grok": "tabAgentGrok",
+  "agy": "tabAgentAgy",
+  "antigravity": "tabAgentAgy",
   "claude-handoff": "tabAgentClaudeHandoff",
   "codex-handoff": "tabAgentCodexHandoff",
 };
@@ -2316,7 +2346,7 @@ function decorateAgentHeader(view, title, agent, status, sessionStatus = null) {
   if (announcement && announcement.textContent !== announcementText) {
     announcement.textContent = announcementText;
   }
-  view.classList.remove("agent-claude", "agent-codex", "agent-none");
+  view.classList.remove("agent-claude", "agent-codex", "agent-agy", "agent-none");
   view.classList.add(`agent-${normalized}`);
   if (normalized === "none") {
     meta?.remove();
@@ -2348,7 +2378,7 @@ function thinkingIndicator(agent) {
   item.setAttribute("role", "status");
   item.append(agentAvatar(normalized));
   const copy = node("div", "thinking-copy");
-  const labelKey = normalized === "codex" ? "thinkingCodex" : "thinkingClaude";
+  const labelKey = normalized === "agy" ? "thinkingAgy" : normalized === "codex" ? "thinkingCodex" : "thinkingClaude";
   const dots = node("span", "thinking-dots");
   dots.setAttribute("aria-hidden", "true");
   for (let index = 0; index < 3; index += 1) {
@@ -2937,7 +2967,10 @@ function timelineBubbles(events, sessionId, agent = "claude") {
   const items = [];
   let previousDay = null;
   groupTimelineEvents(events).forEach((entry) => {
-    const event = entry.kind === "tool-group" ? entry.events[0].event : entry.event;
+    // Tool-only turns are not shown on the phone: the count says nothing the
+    // reader needs (owner request 2026-12-11). toolGroupRow stays for tests/reuse.
+    if (entry.kind === "tool-group") return;
+    const event = entry.event;
     const day = dayLabel(event.ts);
     if (day && day.key !== previousDay) {
       items.push(node("div", "day-separator", day.label));
@@ -3825,11 +3858,13 @@ async function renderLaunch() {
     [
       ["claude", "launchClaude"],
       ["codex", "launchCodex"],
+      ["agy", "tabAgentAgy"],
       ["shell", "launchShell"],
     ].forEach(([kind, labelKey]) => {
       const button = node("button", "launch-kind-card");
       button.type = "button";
-      button.append(svgIcon(kind), node("span", "launch-kind-label", stringFor(labelKey)));
+      const icon = kind === "agy" ? agentAvatar(kind, "launch-kind-icon") : svgIcon(kind);
+      button.append(icon, node("span", "launch-kind-label", stringFor(labelKey)));
       kindButtons.set(kind, button);
       const selectKind = () => {
         selectedKind = kind;
@@ -4081,7 +4116,7 @@ async function renderLaunch() {
             navigate(claudeSessionId);
             return;
           }
-          navigate();
+          navigate(kind === "agy" ? launchResult.sessionId : null);
         } catch (error) {
           return;
         } finally {
@@ -4118,7 +4153,7 @@ function listedDetailStatus(data, overview, target, sessionId) {
     (workspace.panes || []).flatMap((pane) => pane.tabs || []));
   const matches = rows.filter((row) => target === "term"
     ? row.terminalSessionId === sessionId
-    : row.claudeSessionId === sessionId || (row.agent === "codex" &&
+    : row.claudeSessionId === sessionId || (terminalTalkAgent(row.agent) &&
       [row.terminalSessionId, row.agentSessionId].includes(sessionId)));
   if (matches.length !== 1) return "unobserved";
   const row = matches[0];
@@ -4300,7 +4335,19 @@ function tabRoute(row) {
   if (row.lifecycle === "declared" || row.duplicateId || row.linkable === false || tabKind(row) === "web") return null;
   const session = row.claudeSessionId || row.terminalSessionId;
   if (typeof session !== "string" || !/^[A-Za-z0-9_-]+$/.test(session)) return null;
-  return `#/${row.claudeSessionId || validAgent(row.agent) === "codex" ? "talk" : "term"}/${encodeURIComponent(session)}`;
+  return `#/${row.claudeSessionId || terminalTalkAgent(row.agent) ? "talk" : "term"}/${encodeURIComponent(session)}`;
+}
+
+function agyReplacementRoute(overview, sessionId) {
+  if (!Array.isArray(overview?.workspaces)) return undefined;
+  const rows = overview.workspaces.flatMap((workspace) =>
+    (workspace.panes || []).flatMap((pane) => pane.tabs || []));
+  const matches = rows.filter((row) => row.terminalSessionId === sessionId);
+  if (!matches.length) return null;
+  if (matches.length !== 1) return undefined;
+  const row = matches[0];
+  if (row.agent === "claude") return row.claudeSessionId ? tabRoute(row) ?? undefined : undefined;
+  return tabRoute({ ...row, claudeSessionId: null }) ?? undefined;
 }
 
 function terminalListRow(terminal) {
@@ -4773,20 +4820,23 @@ function pruneComposerDrafts() {
   }
 }
 
-function writeComposerDraft(storageKey, text, at = Date.now()) {
+function writeComposerDraft(storageKey, text, at = Date.now(), notice = null, pendingSend = null) {
   try {
     if (!text) {
       window.localStorage.removeItem(storageKey);
-      return;
+    } else {
+      window.localStorage.setItem(storageKey, JSON.stringify({ text, at, ...(notice ? { notice } : {}),
+        ...(pendingSend ? { pendingSend } : {}) }));
+      pruneComposerDrafts();
     }
-    window.localStorage.setItem(storageKey, JSON.stringify({ text, at }));
-    pruneComposerDrafts();
+    return true;
   } catch (error) {
     // Draft storage must never block composing or sending.
+    return false;
   }
 }
 
-function readComposerDraft(storageKey, now = Date.now()) {
+function readComposerDraftRecord(storageKey, now = Date.now()) {
   try {
     const raw = window.localStorage.getItem(storageKey);
     if (!raw) {
@@ -4798,14 +4848,43 @@ function readComposerDraft(storageKey, now = Date.now()) {
       window.localStorage.removeItem(storageKey);
       return null;
     }
-    return draft.text;
+    return draft;
   } catch (error) {
     return null;
   }
 }
 
+function readComposerDraft(storageKey) {
+  return readComposerDraftRecord(storageKey)?.text ?? null;
+}
+
+function recoveredAgyDraft(text) {
+  const copy = node("textarea", "composer-input");
+  copy.readOnly = true;
+  copy.rows = 3;
+  copy.value = text;
+  copy.setAttribute("aria-label", stringFor("agyRecoveredDraft"));
+  const section = node("div", "composer agy-recovered-draft");
+  section.append(node("div", "state-message compact", stringFor("agyRecoveredDraft")), copy);
+  return section;
+}
+
+function transferAgyDraft(from, to) {
+  const source = composerDraftKey("talk", from);
+  const saved = readComposerDraftRecord(source);
+  if (!saved) return true;
+  const target = composerDraftKey("talk", to);
+  const later = readComposerDraftRecord(target);
+  const notice = later?.notice === "agyDeliveryUnconfirmed" ? later.notice : saved.notice;
+  if (!writeComposerDraft(target, prependAgyDraft(saved.text, later?.text), Date.now(), notice)) return false;
+  removeComposerDraft(source);
+  return true;
+}
+
 function composerDraftController(input, target, sessionId) {
   const storageKey = composerDraftKey(target, sessionId);
+  const restored = readComposerDraftRecord(storageKey);
+  let notice = restored?.notice || null;
   input.dataset.draftKey = storageKey;
   let timer = null;
   let restoreTimer = null;
@@ -4816,9 +4895,10 @@ function composerDraftController(input, target, sessionId) {
       timer = null;
     }
   };
-  const flush = (text = input.value) => {
+  const flush = (text = input.value, nextNotice = notice, pendingSend = null) => {
     cancel();
-    writeComposerDraft(storageKey, text);
+    notice = nextNotice;
+    return writeComposerDraft(storageKey, text, Date.now(), notice, pendingSend);
   };
   const schedule = () => {
     if (disposed) {
@@ -4827,14 +4907,15 @@ function composerDraftController(input, target, sessionId) {
     cancel();
     timer = window.setTimeout(() => {
       timer = null;
-      writeComposerDraft(storageKey, input.value);
+      writeComposerDraft(storageKey, input.value, Date.now(), notice);
     }, DRAFT_DEBOUNCE_MS);
   };
   const accepted = () => {
     cancel();
     if (input.value) {
-      writeComposerDraft(storageKey, input.value);
+      writeComposerDraft(storageKey, input.value, Date.now(), notice);
     } else {
+      notice = null;
       removeComposerDraft(storageKey);
     }
   };
@@ -4847,9 +4928,8 @@ function composerDraftController(input, target, sessionId) {
     }
   };
   input.addEventListener("input", schedule);
-  const restored = readComposerDraft(storageKey);
-  if (restored !== null) {
-    input.value = restored;
+  if (restored) {
+    input.value = restored.text;
     if (typeof input.setSelectionRange === "function") {
       const end = input.value.length;
       input.setSelectionRange(end, end);
@@ -4865,7 +4945,7 @@ function composerDraftController(input, target, sessionId) {
       input.dispatchEvent(new Event("input"));
     }
   }
-  return { accepted, cleanup, flush, storageKey };
+  return { accepted, cleanup, flush, storageKey, notice: () => notice, pendingSend: restored?.pendingSend };
 }
 
 function quickCommandRow(input, storageKey, target) {
@@ -5364,6 +5444,10 @@ async function renderTerminal(terminalSessionId) {
   const reservations = node("div", "reservation-list");
   const thinkingSlot = node("div", "terminal-thinking-slot");
   content.replaceChildren(availability, refreshStatus, panel, thinkingSlot, reservations);
+  const priorDraft = readComposerDraftRecord(composerDraftKey("talk", terminalSessionId));
+  if (priorDraft?.notice === "agyConversationChanged" || priorDraft?.notice === "agyDeliveryUnconfirmed") {
+    content.append(recoveredAgyDraft(priorDraft.text));
+  }
   app.replaceChildren(view);
   let refreshing = false;
   let hasOutput = false;
@@ -5624,7 +5708,6 @@ function machineEventBubble(event, eventKey, kind) {
   // Literal text retains every tag and character of the message in the DOM, even
   // when hidden. Do not parse this as markdown or insert executable markup.
   body.append(node("div", "event-text", event.text));
-  if (event.toolCount) body.append(node("div", "tool-count", stringFor("toolRuns", { n: event.toolCount })));
   const when = relativeTime(event.ts);
   if (when) body.append(node("time", "event-time", when));
   const paint = () => {
@@ -5696,7 +5779,7 @@ function eventBubble(event, eventKey = "", agent = "claude") {
   const item = node("article", `event ${normalizedRole}`);
   const role = normalizedRole === "user"
     ? stringFor("roleMe")
-    : validAgent(agent) === "codex" ? agentLabel("codex") : stringFor("roleClaude");
+    : terminalTalkAgent(agent) ? agentLabel(agent) : stringFor("roleClaude");
   item.append(node("span", "event-role", role));
   const bubble = node("div", "bubble");
   const value = typeof event.text === "string" ? event.text : "";
@@ -5716,9 +5799,6 @@ function eventBubble(event, eventKey = "", agent = "claude") {
   }
   if (!value.trim() && !event.toolCount) {
     bubble.append(node("div", "state-message compact", stringFor("talkEmpty")));
-  }
-  if (event.toolCount) {
-    bubble.append(node("div", "tool-count", stringFor("toolRuns", { n: event.toolCount })));
   }
   const when = relativeTime(event.ts);
   if (when) {
@@ -6474,7 +6554,7 @@ function optimisticBubble(sessionId, message, refresh) {
   const item = eventBubble({ role: "user", text: message.text, toolCount: 0 });
   item.dataset.motionKey = message.localId;
   rowContent.set(item, JSON.stringify([message.text, message.status, message.reservationId,
-    Boolean(message.ambiguous), Boolean(message.retry)]));
+    Boolean(message.ambiguous), Boolean(message.retry), Boolean(message.confirming)]));
   const reserved = ["reservedQueued", "reservedPending", "reservedFailed"].includes(message.status);
   item.classList.add(reserved ? "local-reservation" : "optimistic");
   item.classList.toggle("local-sending", message.status === "sending");
@@ -6493,7 +6573,9 @@ function optimisticBubble(sessionId, message, refresh) {
     retry.addEventListener("click", () => void message.retry());
     bubble.append(retry);
   }
-  if (message.reservationId && ["reservedQueued", "reservedPending"].includes(message.status)) {
+  // A send already written to the PC and being confirmed cannot be stopped (2026-12-11).
+  if (message.reservationId && !message.confirming &&
+      ["reservedQueued", "reservedPending"].includes(message.status)) {
     const cancel = node("button", "cancel-reservation", stringFor("cancelReservation"));
     cancel.type = "button";
     cancel.addEventListener("click", async () => {
@@ -6526,6 +6608,7 @@ function optimisticBubble(sessionId, message, refresh) {
 function reservationStatusKey(status) {
   const keys = {
     pending: "reservedPending",
+    delivering: "reservedPending",
     delivered: "reservedDelivered",
     failed: "reservedFailed",
   };
@@ -6566,6 +6649,7 @@ function reconcileOptimistic(sessionId, events, reservations) {
     const record = message.reservationId ? records.get(message.reservationId) : null;
     if (record) {
       const key = reservationStatusKey(record.status);
+      message.confirming = record.status === "delivering";
       if (key) {
         if (key === "reservedDelivered" && message.status !== key) {
           becameDelivered = true;
@@ -6581,6 +6665,8 @@ function reconcileOptimistic(sessionId, events, reservations) {
       lane.status = message.status;
     }
     const match = reflected.find(({ event, key }) => {
+      // A matching history row cannot override the outcome of an agy POST.
+      if (message.agy && message.status !== "sent") return false;
       if (message.baselineReady === false) return false;
       if (event.text !== message.text || claimed.has(key)) return false;
       if (message.eventBaseline) {
@@ -6599,7 +6685,7 @@ function reconcileOptimistic(sessionId, events, reservations) {
     if (match) {
       claimed.set(match.key, { localId: message.localId, reservationId: message.reservationId });
       message.echoKey = match.key;
-      message.onAccepted?.();
+      if (!message.agy) message.onAccepted?.();
       message.status = message.reservationId ? "reservedDelivered" : "sent";
       if (lane?.lane.failed) {
         removeProgressLane(sessionId, message.localId);
@@ -7219,6 +7305,82 @@ function growComposerInput(form, input) {
   });
 }
 
+function agyWriteTarget(sessionId, data) {
+  if (data?.agent !== "agy" || data.terminalSessionId !== sessionId) return null;
+  const fields = [data.agentSessionId, data.agentProcess];
+  if (!fields.every((value) => value === null || typeof value === "string")) return null;
+  return { expectedAgentSessionId: fields[0], expectedAgentProcess: fields[1] };
+}
+
+function sameAgyTarget(left, right) {
+  return !!left && !!right && left.expectedAgentSessionId === right.expectedAgentSessionId &&
+    left.expectedAgentProcess === right.expectedAgentProcess;
+}
+
+function agyCapabilities(data) {
+  const { canSend, canUpload, canInterrupt } = data || {};
+  return [canSend, canUpload, canInterrupt].every((value) => typeof value === "boolean")
+    ? { canSend, canUpload, canInterrupt }
+    : { canSend: false, canUpload: false, canInterrupt: false };
+}
+
+function agyWaitSnapshot(sessionId, previous, data) {
+  const target = agyWriteTarget(sessionId, previous);
+  const paneId = data.pane?.terminalSessionId ?? data.terminalSessionId ?? sessionId;
+  if (data.retryAfterMs || !sameAgyTarget(target, agyWriteTarget(sessionId, { ...data, terminalSessionId: paneId }))) {
+    return null;
+  }
+  const snapshot = { ...previous, ...data.pane, ...agyCapabilities(data.pane),
+    agent: data.agent, terminalSessionId: sessionId,
+    agentSessionId: data.agentSessionId, agentProcess: data.agentProcess,
+    events: data.events, source: data.source, reason: data.reason, sessionStatus: data.sessionStatus };
+  if (data.source === "terminal") snapshot.lines = [];
+  return snapshot;
+}
+
+function prependAgyDraft(text, later) {
+  return later ? `${text}\n\n${later}` : text;
+}
+
+function restoredTalkDraft(text, notice, messages) {
+  if (notice) return text;
+  return messages.some((message) => !message.agy && message.text === text) ? "" : text;
+}
+
+function agyDraftEdit(before, after, { start, end, type }) {
+  const delta = after.length - before.length;
+  if (type === "deleteContentBackward" && start === end) start += delta;
+  if (type === "deleteContentForward" && start === end) end -= delta;
+  if (!["insertText", "insertLineBreak", "insertFromPaste", "deleteContentBackward",
+    "deleteContentForward", "deleteByCut"].includes(type)) return null;
+  // Use the editing selection even if the replacement has identical text.
+  if (start < 0 || end > before.length || end + delta < start ||
+      !after.startsWith(before.slice(0, start)) || !after.endsWith(before.slice(end))) return null;
+  return { start, end, delta };
+}
+
+// A trusted edit agyDraftEdit cannot place (an IME composition or its deletion in
+// Safari, undo, word deletion, a missing beforeinput). Before R6 (2026-12-11) these
+// dropped every restored range, so a delivered paragraph stayed and went out twice.
+function agyDraftDiff(before, after) {
+  // Repeated text makes the changed run ambiguous, so take the union of the run
+  // aligned to the end and to the start. A range it touches is dropped; acceptance
+  // still checks each surviving range's own text. Callers pass two different values.
+  const limit = Math.min(before.length, after.length);
+  const common = (fromStart, cap) => {
+    let n = 0;
+    while (n < cap && (fromStart ? before[n] === after[n]
+      : before[before.length - 1 - n] === after[after.length - 1 - n])) n += 1;
+    return n;
+  };
+  const head = common(true, limit);
+  const late = { start: head, end: before.length - common(false, limit - head) };
+  const tail = common(false, limit);
+  const early = { start: common(true, limit - tail), end: before.length - tail };
+  return { start: Math.min(late.start, early.start), end: Math.max(late.end, early.end),
+    delta: after.length - before.length };
+}
+
 function talkComposer(sessionId, refresh, onDelivered, onOptimistic, getCursorWatermark, getSendSnapshot) {
   const form = node("form", "composer talk-composer");
   const row = node("div", "talk-composer-row");
@@ -7233,10 +7395,52 @@ function talkComposer(sessionId, refresh, onDelivered, onOptimistic, getCursorWa
   send.setAttribute("aria-label", stringFor("send"));
   send.title = stringFor("send");
   send.append(svgIcon("send"));
+  const interrupt = node("button", "send-button talk-interrupt");
+  interrupt.type = "button";
+  interrupt.title = stringFor("agyInterrupt");
+  interrupt.setAttribute("aria-label", interrupt.title);
+  interrupt.append(svgIcon("stop"));
+  interrupt.hidden = true;
+  const notice = node("div", "state-message compact talk-action-notice");
+  notice.setAttribute("role", "status");
+  notice.hidden = true;
+  const showActionNote = (key) => {
+    if (key && notice.parentNode !== form) form.append(notice);
+    notice.hidden = !key;
+    notice.textContent = key ? stringFor(key) : "";
+  };
+  let agyTarget = null;
+  let stopping = false;
+  interrupt.addEventListener("click", async () => {
+    if (!agyTarget || interrupt.hidden || stopping) return;
+    const target = agyTarget;
+    stopping = true;
+    interrupt.disabled = true;
+    showActionNote(null);
+    let conversationChanged = false;
+    try {
+      await postJson(`api/talk/${encodeURIComponent(sessionId)}/key`, { key: "esc", ...target });
+    } catch (error) {
+      conversationChanged = error.details?.error === "agyConversationChanged";
+      if (conversationChanged) form.setCapabilities({ agent: "agy" });
+      showActionNote(conversationChanged ? "agyConversationChanged" : "agyInterruptFailed");
+    } finally {
+      try {
+        await refresh(true, conversationChanged);
+      } finally {
+        stopping = false;
+        interrupt.disabled = false;
+      }
+    }
+  });
   const attachment = composerAttachment(input, async () => {
     const snapshot = getSendSnapshot ? await getSendSnapshot() : null;
     if (snapshot?.error) throw snapshot.error;
-    return snapshot?.data?.agent === "codex" ? "term" : "talk";
+    if (snapshot?.data?.canUpload === false ||
+        (snapshot?.data?.agent === "agy" && !agyCapabilities(snapshot.data).canUpload)) {
+      throw new Error("unsupportedType");
+    }
+    return terminalTalkAgent(snapshot?.data?.agent) ? "term" : "talk";
   });
   const { attach, fileInput, attachStatus } = attachment;
   acceptImagePaste(form, input, attachment);
@@ -7244,21 +7448,148 @@ function talkComposer(sessionId, refresh, onDelivered, onOptimistic, getCursorWa
   const draft = composerDraftController(input, "talk", sessionId);
   const pendingMessages = new Set(messagesFor(sessionId));
   if (talkSendInFlight.has(sessionId)) pendingMessages.add(talkSendInFlight.get(sessionId));
-  for (const message of pendingMessages) {
-    // A route return must not restore the already-submitted text as a new send.
-    if (input.value === message.text) input.value = "";
+  input.value = restoredTalkDraft(input.value, draft.notice(), [...pendingMessages]);
+  const restoredRanges = new Map();
+  let trackedValue = input.value;
+  let beforeEdit = null;
+  let multilineEdit = null;
+  const pending = [...pendingMessages].find((message) => message.agy && message.inFlight &&
+    draft.pendingSend === message.localId);
+  if (pending && trackedValue) {
+    pending.draftRestored = true;
+    restoredRanges.set(pending, [0, trackedValue.length, trackedValue]);
   }
+  // A retry of a restored draft left this composer while it was in flight: the new
+  // composer finds the paragraph the earlier one put in front, as production did.
+  const retried = [...pendingMessages].find((message) => message.agy && message.inFlight &&
+    message.draftRestored && !message.draftConsumed && message !== pending);
+  if (retried && trackedValue) {
+    const prefix = trackedValue === retried.text ? retried.text : `${retried.text}\n\n`;
+    if (trackedValue.startsWith(prefix)) restoredRanges.set(retried, [0, prefix.length, prefix]);
+  }
+  const moveRestoredRanges = ({ start, end, delta }) => {
+    for (const [message, [left, right, text]] of restoredRanges) {
+      if (end <= left) restoredRanges.set(message, [left + delta, right + delta, text]);
+      else if (start < right) restoredRanges.delete(message);
+    }
+  };
+  const rangeHolds = (value, range) => Boolean(range) && value.slice(range[0], range[1]) === range[2];
+  let unconfirmedText = draft.notice() === "agyDeliveryUnconfirmed" ? normalizeSendText(input.value) : null;
+  if (draft.notice()) showActionNote(draft.notice());
+  const blockedByUnconfirmed = () => unconfirmedText !== null && normalizeSendText(input.value) === unconfirmedText;
+  const updateSend = () => {
+    send.disabled = form.dataset.canSend === "false" || talkSendInFlight.has(sessionId) || blockedByUnconfirmed();
+  };
+  input.addEventListener("beforeinput", (event) => {
+    multilineEdit = null;
+    beforeEdit = event.isTrusted && input.value === trackedValue ? {
+      start: input.selectionStart, end: input.selectionEnd, type: event.inputType, data: event.data,
+    } : null;
+  });
+  input.addEventListener("input", (event) => {
+    // Chromium can report each line break separately after one captured edit.
+    if (multilineEdit && !beforeEdit && event.isTrusted && event.inputType === multilineEdit.type &&
+        input.value === trackedValue) return;
+    if (event.isTrusted || input.value !== trackedValue) {
+      const edit = event.isTrusted && beforeEdit?.type === event.inputType
+        ? agyDraftEdit(trackedValue, input.value, beforeEdit) : null;
+      if (edit) {
+        moveRestoredRanges(edit);
+        if (beforeEdit.type === "insertText" && beforeEdit.data?.includes("\n")) {
+          const completed = beforeEdit;
+          multilineEdit = completed;
+          window.setTimeout(() => { if (multilineEdit === completed) multilineEdit = null; }, 0);
+        }
+      } else if (event.isTrusted && input.value !== trackedValue) {
+        moveRestoredRanges(agyDraftDiff(trackedValue, input.value));
+      } else if (event.isTrusted) {
+        // No change: Chrome commits an IME word that equals its composition this way.
+        // Only a selection replaced by the same text drops the ranges it covers.
+        if (beforeEdit && beforeEdit.start < beforeEdit.end) {
+          moveRestoredRanges({ start: beforeEdit.start, end: beforeEdit.end, delta: 0 });
+        }
+      } else {
+        restoredRanges.clear();
+      }
+      trackedValue = input.value;
+    }
+    beforeEdit = null;
+    updateSend();
+  });
   const acceptedMessage = (message) => {
-    if (message.ambiguous && input.value === message.text) input.value = "";
+    if (message.agy) {
+      if (message.draftConsumed) return;
+      message.draftConsumed = true;
+      if (!input.isConnected) {
+        const record = readComposerDraftRecord(draft.storageKey);
+        if (record?.pendingSend === message.localId) {
+          removeComposerDraft(draft.storageKey);
+          return;
+        }
+        // Delivered after this conversation was left: take the paragraph out of
+        // the saved draft too, but only from the very value this composer left.
+        const range = restoredRanges.get(message);
+        restoredRanges.delete(message);
+        if (record?.text === trackedValue && rangeHolds(trackedValue, range)) {
+          const [start, end] = range;
+          trackedValue = trackedValue.slice(0, start) + trackedValue.slice(end);
+          moveRestoredRanges({ start, end, delta: start - end });
+          writeComposerDraft(draft.storageKey, trackedValue, Date.now(), null);
+        }
+        return;
+      }
+      const range = restoredRanges.get(message);
+      restoredRanges.delete(message);
+      if (input.value === trackedValue && rangeHolds(input.value, range)) {
+        const [start, end] = range;
+        input.setRangeText("", start, end, "preserve");
+        moveRestoredRanges({ start, end, delta: start - end });
+        trackedValue = input.value;
+        draft.flush(trackedValue, null);
+        input.dispatchEvent(new Event("input"));
+        return;
+      }
+    } else if (message.ambiguous && input.value === message.text) {
+      input.value = "";
+    }
     draft.accepted();
   };
+  const restoreAgyDraft = (message, note) => {
+    const saved = !input.isConnected ? readComposerDraftRecord(draft.storageKey) : null;
+    const later = input.value || saved?.text || "";
+    if (later !== trackedValue) restoredRanges.clear();
+    if (!message.draftRestored) {
+      const fromPending = !input.value && saved?.pendingSend === message.localId;
+      input.value = fromPending ? later : prependAgyDraft(message.text, later);
+      const prefixLength = fromPending ? later.length : input.value.length - later.length;
+      if (!fromPending) moveRestoredRanges({ start: 0, end: 0, delta: prefixLength });
+      restoredRanges.set(message, [0, prefixLength, input.value.slice(0, prefixLength)]);
+      message.draftRestored = true;
+    } else {
+      input.value = later;
+    }
+    trackedValue = input.value;
+    draft.flush(input.value, note || draft.notice());
+    if (note === "agyDeliveryUnconfirmed") unconfirmedText = normalizeSendText(input.value);
+    if (note) showActionNote(note);
+    input.dispatchEvent(new Event("input"));
+  };
+  form.restoreAgyDraft = restoreAgyDraft;
   for (const message of pendingMessages) message.onAccepted = () => acceptedMessage(message);
   input.addEventListener("focus", () => {
     syncVisualViewport();
   });
-  const submitMessage = async (message) => {
+  const newOperationKey = () => globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`;
+  const submitMessage = async (message, fromComposer = false) => {
     if (message.inFlight || message.echoKey || message.ambiguous || talkSendInFlight.has(sessionId)) return;
+    if (message.agy && !sameAgyTarget(agyTarget, message.agy)) return;
     if (message.status === "sendFailed") {
+      if (message.textRemains) {
+        // A confirmed preflight refusal is safe to retry as a new action.
+        // Transport retries of the same POST keep the original key.
+        message.operationKey = newOperationKey();
+        message.textRemains = false;
+      }
       message.submittedAt = Date.now();
       message.cursorWatermark = getCursorWatermark ? getCursorWatermark() : null;
       message.eventBaseline = new Set(talkEventKeys(observedTalkEvents.get(sessionId) || []).map(({ key }) => key));
@@ -7268,11 +7599,15 @@ function talkComposer(sessionId, refresh, onDelivered, onOptimistic, getCursorWa
     message.inFlight = true;
     talkSendInFlight.set(sessionId, message);
     message.status = "sending";
+    showActionNote(null);
     const text = message.text;
-    // Reusing a failed row also consumes its restored draft, not a second row.
-    if (input.value === text) {
-      draft.flush(text);
+    if (message.agy ? fromComposer : input.value === text) {
+      draft.flush(text, null, message.agy ? message.localId : null);
+      unconfirmedText = null;
       input.value = "";
+      trackedValue = "";
+      restoredRanges.clear();
+      if (message.agy) message.draftRestored = false;
       input.style.height = "auto";
     }
     send.disabled = true;
@@ -7281,6 +7616,7 @@ function talkComposer(sessionId, refresh, onDelivered, onOptimistic, getCursorWa
       activeTalkView.token === routeToken ? activeTalkView : null;
     (currentView()?.paint || onOptimistic)();
     if (form.isConnected) scrollTalkToBottom(routeToken, { smooth: true });
+    let conversationChanged = false;
     try {
       if (getSendSnapshot && message.baselineReady === false) {
         const snapshot = await getSendSnapshot();
@@ -7299,37 +7635,52 @@ function talkComposer(sessionId, refresh, onDelivered, onOptimistic, getCursorWa
       message.seatAssistantBaseline = [...(observedTalkEvents.get(sessionId) || [])]
         .reverse().find((event) => event.role === "assistant");
       message.seatAssistantBaseline = message.seatAssistantBaseline ? eventStableKey(message.seatAssistantBaseline) : "";
-      const snapshot = getSendSnapshot ? await getSendSnapshot() : null;
+      const snapshot = getSendSnapshot && !message.agy ? await getSendSnapshot() : null;
       if (snapshot?.error || snapshot?.data?.canSend === false) {
         const error = new Error("sendTargetUnavailable");
         error.notSent = true;
         throw error;
       }
-      const codex = snapshot?.data?.agent === "codex";
-      const sendId = codex ? snapshot.data.terminalSessionId : sessionId;
+      if (snapshot?.data?.agent === "agy") {
+        const error = new Error("sendTargetUnavailable");
+        error.notSent = true;
+        throw error;
+      }
+      const terminal = message.agy || terminalTalkAgent(snapshot?.data?.agent);
+      const sendId = message.agy ? sessionId : terminal ? snapshot.data.terminalSessionId : sessionId;
       if (typeof sendId !== "string" || !/^[A-Za-z0-9_-]+$/.test(sendId)) {
         const error = new Error("sendTargetUnavailable");
         error.notSent = true;
         throw error;
       }
-      const result = await postJson(`api/${codex ? "term" : "talk"}/${encodeURIComponent(sendId)}/send`, { text,
-        ...(message.normalizedCharacters ? { normalizedCharacters: message.normalizedCharacters } : {}) });
+      const result = await postJson(`api/${terminal ? "term" : "talk"}/${encodeURIComponent(sendId)}/send`, { text,
+        ...(message.normalizedCharacters ? { normalizedCharacters: message.normalizedCharacters } : {}),
+        ...message.agy }, { idempotencyKey: message.operationKey,
+        ...(message.agy ? { timeoutMs: AGY_SEND_TIMEOUT_MS } : {}) });
       if (result.seat === "busy" && ["delivered", "reserved"].includes(result.result)) {
         if (!busySeatMessages.has(sessionId)) busySeatMessages.set(sessionId, new Map());
         message.seatObservedWorking = currentView()?.status() === "working";
         busySeatMessages.get(sessionId).set(message.localId, message);
       }
       if (result.result === "delivered") {
-        message.onAccepted?.();
         message.status = "sent";
-        (currentView()?.delivered || onDelivered)();
+        if (!message.agy || sameAgyTarget(agyTarget, message.agy)) {
+          message.onAccepted?.();
+          (currentView()?.delivered || onDelivered)();
+        }
       } else if (result.result === "reserved") {
         message.onAccepted?.();
         message.status = "reservedQueued";
         message.reservationId = result.id;
+        message.confirming = result.reason === "confirming";
       } else if (!message.echoKey) {
         message.status = "sendFailed";
-        if (!input.value) {
+        if (message.agy && ["agyDeliveryUnconfirmed", "textRemains"].includes(result.reason)) {
+          message.ambiguous = result.reason === "agyDeliveryUnconfirmed";
+          message.textRemains = result.reason === "textRemains";
+          const active = currentView()?.composer || form;
+          active.restoreAgyDraft(message, result.reason);
+        } else if (!input.value) {
           input.value = text;
           input.dispatchEvent(new Event("input"));
         }
@@ -7337,7 +7688,20 @@ function talkComposer(sessionId, refresh, onDelivered, onOptimistic, getCursorWa
     } catch (error) {
       message.status = message.echoKey ? "sent" : "sendFailed";
       message.ambiguous = !message.echoKey && !error.notSent && (!error.status || error.status >= 500);
-      if (!message.echoKey && !input.value) {
+      const active = currentView()?.composer || form;
+      const code = error.details?.error;
+      conversationChanged = !!message.agy && code === "agyConversationChanged";
+      if (message.agy && (code === "agyConversationChanged" || code === "agyOperationChanged")) {
+        message.status = "sendFailed";
+        message.echoKey = null;
+        removeOptimistic(sessionId, message.localId);
+        removeProgressLane(sessionId, message.localId);
+        if (sameAgyTarget(active.agyTarget(), message.agy)) active.setCapabilities({ agent: "agy" });
+        active.showActionNote("agyConversationChanged");
+      }
+      if (message.agy && !message.echoKey) {
+        active.restoreAgyDraft(message, message.ambiguous ? "agyDeliveryUnconfirmed" : null);
+      } else if (!message.echoKey && !input.value) {
         input.value = text;
         input.dispatchEvent(new Event("input"));
       }
@@ -7346,10 +7710,10 @@ function talkComposer(sessionId, refresh, onDelivered, onOptimistic, getCursorWa
       talkSendInFlight.delete(sessionId);
       commitLaneMessageStatus(sessionId, message, Date.now());
       (currentView()?.paint || onOptimistic)();
-      send.disabled = false;
+      updateSend();
       send.removeAttribute("aria-busy");
       try {
-        await (currentView()?.refresh || refresh)(true);
+        await (currentView()?.refresh || refresh)(true, conversationChanged);
       } catch (refreshError) {
         syncLaneTicker(sessionId);
       }
@@ -7366,7 +7730,7 @@ function talkComposer(sessionId, refresh, onDelivered, onOptimistic, getCursorWa
     if (!text || send.disabled || talkSendInFlight.has(sessionId)) return;
     const failed = messagesFor(sessionId).find((message) => message.text === text && message.status === "sendFailed");
     if (failed) {
-      if (!failed.ambiguous) void submitMessage(failed);
+      if (!failed.ambiguous) void submitMessage(failed, true);
       return;
     }
     input.value = text;
@@ -7375,14 +7739,18 @@ function talkComposer(sessionId, refresh, onDelivered, onOptimistic, getCursorWa
     const message = {
       localId: `${submittedAt}-${Math.random()}`,
       text, normalizedCharacters, status: "sending", reservationId: null, submittedAt, cursorWatermark,
-      baselineReady: !getSendSnapshot,
+      baselineReady: !getSendSnapshot || agyTarget !== null,
       eventBaseline: new Set(talkEventKeys(observedTalkEvents.get(sessionId) || []).map(({ key }) => key)),
     };
+    if (agyTarget) {
+      message.agy = agyTarget;
+      message.operationKey = newOperationKey();
+    }
     message.retry = () => submitMessage(message);
     message.onAccepted = () => acceptedMessage(message);
     messagesFor(sessionId).push(message);
     registerProgressLane(sessionId, message, cursorWatermark);
-    void submitMessage(message);
+    void submitMessage(message, true);
   });
   const inputTools = node("div", "talk-input-tools");
   const reveal = node("button", "quick-command-reveal");
@@ -7410,6 +7778,28 @@ function talkComposer(sessionId, refresh, onDelivered, onOptimistic, getCursorWa
     activeQuickCommandCleanup();
   }
   form.quickCommandsCleanup = composerCleanup;
+  form.setCapabilities = (data) => {
+    const agy = data.agent === "agy";
+    if (agy) {
+      if (!interrupt.parentNode) row.insertBefore(interrupt, fileInput);
+      if (notice.parentNode !== form) form.append(notice);
+    } else {
+      interrupt.remove();
+      if (notice.hidden) notice.remove();
+    }
+    agyTarget = agy ? agyWriteTarget(sessionId, data) : null;
+    const capabilities = agy ? agyCapabilities(data) : data;
+    const writable = (!agy || agyTarget !== null) && capabilities.canSend !== false;
+    form.dataset.canSend = String(writable);
+    updateSend();
+    attach.hidden = capabilities.canUpload === false;
+    fileInput.disabled = attach.hidden;
+    interrupt.hidden = !agyTarget || capabilities.canInterrupt !== true;
+    interrupt.disabled = stopping;
+  };
+  form.agyTarget = () => agyTarget;
+  form.showActionNote = showActionNote;
+  form.persistAgyDraft = () => draft.flush(input.value, draft.notice() || "agyConversationChanged");
   activeQuickCommandCleanup = composerCleanup;
   return form;
 }
@@ -7481,10 +7871,29 @@ function askFromPayload(data) {
   return ask;
 }
 
-// Every row but the multiSelect Submit row, which the confirm button replaces.
+// Every row but the Submit row, which the confirm button replaces, and the
+// review screen's Cancel row, which is never an answer.
 function askVisibleOptions(ask) {
   return (Array.isArray(ask.options) ? ask.options : [])
-    .filter((option) => option && typeof option === "object" && option.role !== "submit");
+    .filter((option) => option && typeof option === "object" &&
+      option.role !== "submit" && option.role !== "cancel");
+}
+
+// The free-input row the phone can type into: the server says the question
+// takes free text, and the row is there with nothing typed in it on the PC.
+function askFreeRow(ask, allowed) {
+  if (allowed !== true || ask.kind === "review" || ask.multi_select || ask.layout === "preview") return null;
+  const rows = askVisibleOptions(ask).filter((option) => option.role === "typeSomething");
+  const row = rows.length === 1 ? rows[0] : null;
+  return row && Number.isInteger(row.index) && row.index >= 1 && row.index <= 9 &&
+    typeof row.draft !== "string" ? row : null;
+}
+
+// The same question across re-reads, whatever the cursor or the PC's draft did.
+function askIdentity(ask) {
+  const active = (Array.isArray(ask.tabs) ? ask.tabs : [])
+    .find((tab) => tab && tab.active === true);
+  return [ask.kind, active ? String(active.label) : "", ask.question].join("\n");
 }
 
 function askChoosable(option) {
@@ -7502,17 +7911,42 @@ function askInitialSelection(ask) {
   return selected;
 }
 
-function askAnswerBody(ask, fingerprint, selected) {
+function askAnswerBody(ask, fingerprint, selected, free) {
   if (ask.kind === "review") return { fingerprint, submit: true };
+  if (free && free.on === true) return { fingerprint, answers: { [ask.question]: { text: free.text } } };
   const picks = Array.from(selected).filter(Number.isInteger).sort((left, right) => left - right);
   return { fingerprint, answers: { [ask.question]: ask.multi_select ? picks : picks[0] } };
 }
 
-function askCardView(ask, onToggle, onConfirm) {
+// Everything the card draws from an ask. Two asks with the same shape need no new card.
+function askShape(ask, freeRow) {
+  const tabs = (Array.isArray(ask.tabs) ? ask.tabs : [])
+    .map((tab) => [tab && tab.label, !!(tab && tab.answered === true), !!(tab && tab.active === true)]);
+  const options = askVisibleOptions(ask).map((option) => [
+    option.index, option.label, option.role, option.description || "",
+    option.checked === true, typeof option.draft === "string"]);
+  return JSON.stringify([ask.kind, ask.header || "", ask.layout || "", ask.multi_select === true,
+    tabs, options, freeRow ? 1 : 0, ask.review_answers || null]);
+}
+
+function reusableAgyAsk(current, shape, question, fingerprint, target) {
+  return current?.fingerprint === fingerprint && current.ask.question === question &&
+    current.shape === shape && sameAgyTarget(current.target, target);
+}
+
+// A textarea grows with what is typed up to the card's own limit (CSS), then scrolls.
+function askFitField(field) {
+  field.style.height = "auto";
+  field.style.height = `${field.scrollHeight}px`;
+}
+
+// ``freeText`` is null, or the row that takes typed text with its state and handlers.
+function askCardView(ask, onToggle, onConfirm, freeText, agent) {
   const card = node("section", "ask-card");
-  card.setAttribute("aria-label", stringFor("askCardLabel"));
+  const caption = stringFor(agent === "agy" ? "askCardAgyLabel" : "askCardLabel");
+  card.setAttribute("aria-label", caption);
   const head = node("div", "ask-head");
-  head.append(node("span", "ask-kicker", stringFor("askCardLabel")));
+  head.append(node("span", "ask-kicker", caption));
   const tabs = (Array.isArray(ask.tabs) ? ask.tabs : [])
     .filter((tab) => tab && typeof tab.label === "string" && tab.label);
   if (tabs.length > 1) {
@@ -7532,8 +7966,16 @@ function askCardView(ask, onToggle, onConfirm) {
     head.append(node("span", "ask-header", ask.header));
   }
   const review = ask.kind === "review";
-  card.append(head, node("p", "ask-question", review ? stringFor("askReviewHeading") : ask.question));
+  const question = node("p", "ask-question", review ? stringFor("askReviewHeading") : ask.question);
+  if (agent === "agy") {
+    question.style.whiteSpace = "pre-wrap";
+    question.style.overflowWrap = "anywhere";
+  }
+  card.append(head, question);
   const buttons = [];
+  let freeRow = null;
+  let freeWrap = null;
+  let freeField = null;
   if (review) {
     const list = node("dl", "ask-review");
     const answers = ask.review_answers && typeof ask.review_answers === "object" ? ask.review_answers : {};
@@ -7549,8 +7991,41 @@ function askCardView(ask, onToggle, onConfirm) {
     group.setAttribute("role", ask.multi_select ? "group" : "radiogroup");
     group.setAttribute("aria-label", ask.question);
     let inert = false;
+    let draftOnPc = false;
     askVisibleOptions(ask).forEach((option) => {
+      if (freeText && option === freeText.row) {
+        // Typed here, not at the PC: the row is a radio and its field opens just below.
+        const typing = node("button", "ask-option is-free");
+        const mark = node("span", "ask-mark");
+        mark.setAttribute("aria-hidden", "true");
+        const body = node("span", "ask-option-body");
+        body.append(node("span", "ask-option-label", stringFor("askFreeTextRow")));
+        typing.type = "button";
+        typing.setAttribute("role", "radio");
+        typing.setAttribute("aria-checked", "false");
+        typing.dataset.askFree = "1";
+        typing.append(mark, body);
+        typing.addEventListener("click", () => freeText.onSelect());
+        buttons.push(typing);
+        group.append(typing);
+        freeRow = typing;
+        freeWrap = node("div", "ask-free");
+        freeField = node("textarea", "ask-free-input");
+        freeField.rows = 3;
+        freeField.maxLength = 1000;
+        freeField.value = freeText.state.text;
+        freeField.setAttribute("aria-label", stringFor("askFreeTextLabel"));
+        freeField.addEventListener("input", () => {
+          askFitField(freeField);
+          freeText.onInput(freeField.value);
+        });
+        freeWrap.append(freeField, node("p", "ask-free-hint", stringFor("askFreeTextHint")));
+        freeWrap.hidden = freeText.state.on !== true;
+        group.append(freeWrap);
+        return;
+      }
       const choosable = askChoosable(option);
+      if (option.role === "typeSomething" && typeof option.draft === "string") draftOnPc = true;
       const row = choosable ? node("button", "ask-option") : node("div", "ask-option is-inert");
       const body = node("span", "ask-option-body");
       const number = Number.isInteger(option.index) ? `${option.index}. ` : "";
@@ -7577,7 +8052,10 @@ function askCardView(ask, onToggle, onConfirm) {
       group.append(row);
     });
     card.append(group);
-    if (inert) card.append(node("p", "ask-note", stringFor("askFreeTextOnPc")));
+    if (inert) {
+      const key = freeRow ? "askChatOnPc" : draftOnPc ? "askFreeTextDraftOnPc" : "askFreeTextOnPc";
+      card.append(node("p", "ask-note", stringFor(key)));
+    }
     // The preview layout keeps each option's drawing beside the list on the
     // PC; the parser reads labels only there, so the card says where it is.
     if (ask.layout === "preview") card.append(node("p", "ask-note", stringFor("askPreviewOnPc")));
@@ -7591,12 +8069,16 @@ function askCardView(ask, onToggle, onConfirm) {
   note.setAttribute("role", "status");
   note.setAttribute("aria-live", "polite");
   card.append(actions, note);
-  return { card, buttons, confirm, note };
+  return { card, buttons, confirm, note, freeRow, freeWrap, freeField };
 }
 
 const ASK_ERROR_STRINGS = {
   askReviewUnsupported: "askReviewUnsupported",
   askNotDelivered: "askNotDelivered",
+  askFreeTextLeft: "askFreeTextLeft",
+  askFreeTextTooLong: "askFreeTextTooLong",
+  askFreeTextVim: "askFreeTextVim",
+  askFreeTextInvalid: "askFreeTextInvalid",
 };
 
 // Reads the question when the talk screen opens and every few seconds while it
@@ -7616,6 +8098,11 @@ function talkAskCard(sessionId, token, view, composer, onDelivered) {
   let carryNote = null;
   let current = null;
   let started = false;
+  // What was typed into the free-input row is kept for as long as the question
+  // is the same one, across re-reads and rebuilt cards; the next question or a
+  // delivered answer starts it empty.
+  const emptyFree = (identity) => ({ identity, on: false, text: "" });
+  let freeState = emptyFree("");
   const live = () => !stopped && token === routeToken;
   const clearTimer = () => {
     if (timer !== null) window.clearTimeout(timer);
@@ -7631,12 +8118,20 @@ function talkAskCard(sessionId, token, view, composer, onDelivered) {
   };
   const paint = () => {
     if (!current) return;
+    const typing = current.freeRow !== null && freeState.on === true;
     current.buttons.forEach((button) => {
-      button.setAttribute("aria-checked", String(current.selected.has(Number(button.dataset.askIndex))));
+      const on = button.dataset.askFree === "1"
+        ? typing : current.selected.has(Number(button.dataset.askIndex));
+      button.setAttribute("aria-checked", String(on));
       button.disabled = sending;
     });
-    current.confirm.disabled = sending ||
-      (current.ask.kind !== "review" && current.selected.size === 0);
+    if (current.freeWrap) {
+      current.freeWrap.hidden = !typing;
+      current.freeField.disabled = sending;
+      if (typing) askFitField(current.freeField);
+    }
+    const empty = typing ? !freeState.text.trim() : current.selected.size === 0;
+    current.confirm.disabled = sending || (current.ask.kind !== "review" && empty);
     if (sending) current.card.setAttribute("aria-busy", "true");
     else current.card.removeAttribute("aria-busy");
   };
@@ -7646,6 +8141,7 @@ function talkAskCard(sessionId, token, view, composer, onDelivered) {
   const toggle = (index) => {
     if (!current || sending) return;
     const { ask, selected } = current;
+    freeState.on = false;
     if (ask.multi_select) {
       if (selected.has(index)) selected.delete(index);
       else selected.add(index);
@@ -7657,25 +8153,69 @@ function talkAskCard(sessionId, token, view, composer, onDelivered) {
     say("");
     paint();
   };
+  const selectFree = () => {
+    if (!current || sending || current.freeRow === null) return;
+    freeState.on = true;
+    current.selected.clear();
+    carryNote = null;
+    say("");
+    paint();
+    current.freeField.focus();
+  };
+  const typeFree = (value) => {
+    freeState.text = value;
+    carryNote = null;
+    say("");
+    paint();
+  };
   const remove = () => {
     if (current) current.card.remove();
     current = null;
   };
-  const apply = (data) => {
+  const apply = (data, target) => {
+    const agy = view.classList.contains("agent-agy");
+    if ((agy || target) && !sameAgyTarget(target, composer.agyTarget())) return;
     const ask = askFromPayload(data);
     if (!ask) {
       remove();
       return;
     }
-    if (current && current.fingerprint === data.fingerprint) return;
+    if (!agy && current && current.fingerprint === data.fingerprint) return;
     const followBottom = isNearPageBottom();
-    const parts = askCardView(ask, toggle, () => void send());
-    const next = { ...parts, ask, fingerprint: data.fingerprint, selected: askInitialSelection(ask) };
+    const identity = askIdentity(ask);
+    if (freeState.identity !== identity) freeState = emptyFree(identity);
+    const freeRow = askFreeRow(ask, data.freeTextAllowed);
+    if (!freeRow) freeState.on = false;
+    const shape = askShape(ask, freeRow);
+    if (agy && reusableAgyAsk(current, shape, ask.question, data.fingerprint, target)) return;
+    if (!agy && current && current.card.isConnected && current.shape === shape) {
+      // The same question with nothing on the card to redraw (the PC's cursor moved):
+      // the card and its field stay as they are, so a composition in progress, the
+      // caret and the focus are not touched.
+      current.ask = ask;
+      current.fingerprint = data.fingerprint;
+      if (carryNote) say(carryNote);
+      carryNote = null;
+      paint();
+      return;
+    }
+    const refocus = current !== null && current.freeField !== null &&
+      document.activeElement === current.freeField;
+    let next;
+    const parts = askCardView(ask, (index) => { if (current === next) toggle(index); },
+      () => { if (current === next) void send(); },
+      freeRow ? { row: freeRow, state: freeState, onSelect: selectFree, onInput: typeFree } : null,
+      agy ? "agy" : "claude");
+    next = { ...parts, ask, fingerprint: data.fingerprint, shape, target, selected: askInitialSelection(ask) };
     if (current && current.card.isConnected) current.card.replaceWith(next.card);
     else if (composer.isConnected && composer.parentNode === view) view.insertBefore(next.card, composer);
     else return;
     current = next;
     paint();
+    if (refocus && next.freeField !== null && freeState.on === true) {
+      next.freeField.focus();
+      next.freeField.setSelectionRange(freeState.text.length, freeState.text.length);
+    }
     if (carryNote) say(carryNote);
     carryNote = null;
     if (followBottom) scrollTalkToBottom(token, { smooth: true });
@@ -7689,9 +8229,10 @@ function talkAskCard(sessionId, token, view, composer, onDelivered) {
     clearTimer();
     fetching = true;
     started = true;
+    const target = composer.agyTarget();
     try {
       const data = await fetchJson(url);
-      if (live() && !sending) apply(data);
+      if (live() && !sending) apply(data, target);
     } catch (error) {
       // What is on screen stays; the next read decides.
     } finally {
@@ -7709,8 +8250,11 @@ function talkAskCard(sessionId, token, view, composer, onDelivered) {
   const send = async () => {
     if (!current || sending || !live()) return;
     const target = current;
-    const body = askAnswerBody(target.ask, target.fingerprint, target.selected);
-    if (target.ask.kind !== "review" && !target.selected.size) return;
+    if (target.target && !sameAgyTarget(target.target, composer.agyTarget())) return;
+    const typing = target.freeRow !== null && freeState.on === true;
+    if (target.ask.kind !== "review" && (typing ? !freeState.text.trim() : !target.selected.size)) return;
+    const body = { ...askAnswerBody(target.ask, target.fingerprint, target.selected, typing ? freeState : null),
+      ...target.target };
     sending = true;
     clearTimer();
     carryNote = null;
@@ -7718,10 +8262,12 @@ function talkAskCard(sessionId, token, view, composer, onDelivered) {
     say("askSending");
     let reread = false;
     let failure = null;
+    let conversationChanged = false;
     try {
       const result = await postJson(url, body, { timeoutMs: ASK_POST_TIMEOUT_MS });
       if (result && result.result === "delivered") {
         if (live() && current === target) remove();
+        freeState = emptyFree("");
       } else if (result && result.result === "advanced") {
         reread = true;
       } else {
@@ -7732,6 +8278,16 @@ function talkAskCard(sessionId, token, view, composer, onDelivered) {
       if (code === "askChanged") {
         reread = true;
         failure = "askChanged";
+      } else if (code === "agyConversationChanged") {
+        conversationChanged = true;
+        composer.setCapabilities({ agent: "agy" });
+        composer.showActionNote("agyConversationChanged");
+        remove();
+      } else if (target.target && code === "keyNotConfirmed") {
+        target.selected.clear();
+        composer.showActionNote("agyAnswerUnconfirmed");
+        reread = true;
+        if (current) onDelivered();
       } else {
         failure = ASK_ERROR_STRINGS[code] || "askFailed";
       }
@@ -7742,7 +8298,7 @@ function talkAskCard(sessionId, token, view, composer, onDelivered) {
     paint();
     say(failure && current === target ? failure : "");
     if (!current) {
-      onDelivered();
+      onDelivered(conversationChanged);
       schedule();
       return;
     }
@@ -7767,6 +8323,10 @@ function talkAskCard(sessionId, token, view, composer, onDelivered) {
       // so an answer given at the PC clears the card here too.
       if (next === "attention" || previous === "attention") void read();
     },
+    agyChanged() {
+      remove();
+      if (started) void read();
+    },
     stop() {
       stopped = true;
       clearTimer();
@@ -7775,6 +8335,15 @@ function talkAskCard(sessionId, token, view, composer, onDelivered) {
       return timer !== null || fetching || sending;
     },
   };
+}
+
+function canPaintTalkCache(knownTab, cached) {
+  return !!cached && knownTab?.agent !== "agy" && cached.data?.agent !== "agy";
+}
+
+function keepTalkTranscript(data, existing, identity, previousIdentity) {
+  if (identity !== previousIdentity || (data.agent === "agy" && data.source === "terminal")) return [];
+  return existing;
 }
 
 async function renderTalk(sessionId) {
@@ -7798,7 +8367,7 @@ async function renderTalk(sessionId) {
   view.classList.add("talk-screen");
   const knownTab = (drawerOverview?.workspaces || []).flatMap((workspace) =>
     sortedWorkspaceTabs(drawerWorkspaceData(workspace)))
-    .find((tab) => tab.claudeSessionId === sessionId || (tab.agent === "codex" &&
+    .find((tab) => tab.claudeSessionId === sessionId || (terminalTalkAgent(tab.agent) &&
       [tab.terminalSessionId, tab.agentSessionId].includes(sessionId)));
   if (knownTab) decorateAgentHeader(view, knownTab.title, validAgent(knownTab.agent), displayStatus(knownTab));
   content.classList.add("talk-content");
@@ -7815,6 +8384,8 @@ async function renderTalk(sessionId) {
   fallbackPanel.hidden = true;
   const timeline = node("div", "timeline");
   const cacheName = `talk:${sessionId}`;
+  const cached = readDataCache(cacheName);
+  let agyRoute = knownTab?.agent === "agy" || cached?.data?.agent === "agy";
   let firstPaint = true;
   const reservationList = node("div", "reservation-list");
   content.replaceChildren(
@@ -7827,6 +8398,7 @@ async function renderTalk(sessionId) {
   let refreshing = false;
   let loadingOlder = false;
   let timelineRevision = 0;
+  let fullReadRevision = 0;
   let transcriptEvents = [];
   let nextBefore = null;
   let atStart = false;
@@ -7837,6 +8409,7 @@ async function renderTalk(sessionId) {
   let refreshQueued = false;
   let historyLoadFailed = false;
   let fallbackOutputValue = "";
+  let freshSeat = false;
   let fallbackPostDeliverySnapshot = false;
   let anchorRestorePending = false;
   let timelineSignature = "";
@@ -7851,6 +8424,9 @@ async function renderTalk(sessionId) {
   let olderLoadPending = false;
   let currentSessionStatus = null;
   let transcriptIdentity = "";
+  let recoveringAgyReplacement = readComposerDraftRecord(composerDraftKey("talk", sessionId))?.notice ===
+    "agyConversationChanged";
+  let talkClosed = false;
 
   const paintSessionStatus = (status) => {
     // Unavailable metadata on an empty/failed wait is not a model change.
@@ -7927,7 +8503,7 @@ async function renderTalk(sessionId) {
   };
 
   const paintTimeline = (anchors = null) => {
-    if (token !== routeToken) return;
+    if (token !== routeToken || (agyRoute && !latestSendSnapshot)) return;
     reconcileOptimistic(sessionId, transcriptEvents, latestReservations);
     const now = Date.now();
     syncSessionLanes(sessionId, {
@@ -7992,12 +8568,14 @@ async function renderTalk(sessionId) {
       }
     }
     attachProgressLanes(sessionId, bubbles, now);
-    if (thinkingState.visible && ["claude", "codex"].includes(currentAgent)) {
+    if (thinkingState.visible && !freshSeat && currentAgent !== "none") {
       bubbles.push(thinkingIndicator(currentAgent));
     }
-    const emptyState = source === "terminal"
-      ? []
-      : [node("div", "state-message", stringFor("talkEmpty"))];
+    const emptyState = freshSeat
+      ? [node("div", "state-message talk-fresh-seat", stringFor("talkFreshSeat"))]
+      : source === "terminal"
+        ? []
+        : [node("div", "state-message", stringFor("talkEmpty"))];
     const oldKeys = new Set(Array.from(timeline.querySelectorAll(".event"),
       (item) => item.dataset.timelineKey || item.dataset.motionKey));
     const arrived = !firstPaint && anchors === null && bubbles.some((item) =>
@@ -8040,11 +8618,15 @@ async function renderTalk(sessionId) {
     const incoming = Array.isArray(data.events)
       ? data.events.filter((event) => event && typeof event === "object")
       : [];
-    const identity = !data.agentSessionId && data.source === "terminal" &&
+    const agy = data.agent === "agy";
+    const target = agyWriteTarget(sessionId, data);
+    const previousTarget = composer.agyTarget();
+    const identity = agy ? JSON.stringify(["agy", data.agentSessionId ?? null, data.agentProcess ?? null])
+      : !data.agentSessionId && data.source === "terminal" &&
       source === "transcript" && validAgent(data.agent) === currentAgent
       ? transcriptIdentity : `${validAgent(data.agent)}:${data.agentSessionId || sessionId}`;
+    transcriptEvents = keepTalkTranscript(data, transcriptEvents, identity, transcriptIdentity);
     if (transcriptIdentity && identity !== transcriptIdentity) {
-      transcriptEvents = [];
       currentSessionStatus = null;
       nextBefore = null;
       atStart = false;
@@ -8054,20 +8636,48 @@ async function renderTalk(sessionId) {
     }
     transcriptIdentity = identity;
     currentAgent = validAgent(data.agent);
+    agyRoute = agy;
     currentStatus = detailDisplayStatus(data);
     decorateAgentHeader(view, data.title, currentAgent, currentStatus, currentSessionStatus);
     if (!older) paintSessionStatus(data.sessionStatus);
-    if (currentAgent === "claude") askCard.statusChanged(currentStatus);
+    composer.setCapabilities(data);
+    if ((agy || previousTarget) && !sameAgyTarget(previousTarget, target)) {
+      for (const message of messagesFor(sessionId)) {
+        if (message.agy && !sameAgyTarget(message.agy, target)) {
+          removeOptimistic(sessionId, message.localId);
+          removeProgressLane(sessionId, message.localId);
+        }
+      }
+      claimedTalkEvents.delete(sessionId);
+      askCard.agyChanged();
+    }
+    if (currentAgent === "claude" || agy) askCard.statusChanged(currentStatus);
     closePane.update(data);
     if (data.source === "terminal" && !transcriptEvents.length) {
       source = "terminal";
       atStart = true;
       nextBefore = null;
-      noTranscript.hidden = false;
-      fallbackPanel.hidden = false;
+      // Claude Code writes no log until the first message, so a seat just
+      // started always lands here. Until something is sent (or the seat asks),
+      // that is a fresh seat, not a missing log: no warning, no screen dump.
       const lines = Array.isArray(data.lines)
         ? data.lines.filter((line) => typeof line === "string")
         : [];
+      // Only while the start-up banner is still the screen; a resumed seat
+      // whose log is elsewhere keeps the warning and the screen.
+      freshSeat = currentAgent !== "none" && (!agy || data.reason === "agyConversationUnbound") &&
+        !messagesFor(sessionId).length && currentStatus !== "attention" &&
+        lines.some((line) => /Claude Code v\d|OpenAI Codex|Antigravity CLI \d/.test(line)) &&
+        !lines.some((line) => /^\s*[>\u276f\u203a]\s+(?!Try\b)\S/.test(line) &&
+          !(currentAgent === "agy" && /^> Auto mode:/.test(line)));
+      if (currentAgent === "agy") {
+        noTranscript.textContent = stringFor(
+          ["agyRecordUnsupported", "agyConversationUnbound", "agyRecordMissing", "agyRecordBusy"].includes(data.reason)
+            ? data.reason : "talkNoTranscript"
+        );
+      }
+      noTranscript.hidden = freshSeat;
+      fallbackPanel.hidden = freshSeat;
       const nextFallbackOutput = lines.join("\n");
       fallbackOutputChanged = previousSource === "terminal" &&
         nextFallbackOutput !== fallbackOutputValue;
@@ -8075,6 +8685,7 @@ async function renderTalk(sessionId) {
       fallbackOutput.textContent = nonemptyText(nextFallbackOutput);
     } else {
       source = "transcript";
+      freshSeat = false;
       noTranscript.hidden = true;
       fallbackPanel.hidden = true;
       transcriptEvents = mergeTranscriptEvents(transcriptEvents, incoming);
@@ -8135,7 +8746,7 @@ async function renderTalk(sessionId) {
       .map((record) => reservationRow(sessionId, record, refresh));
     reservationList.replaceChildren(...rows);
     fetchNotice(reservationList, reservationData.error);
-    if (!cached) {
+    if (!cached && !agy) {
       const snapshot = {
         data: { ...data, events: transcriptEvents, atStart, nextBefore },
         reservations: { reservations: latestReservations },
@@ -8166,6 +8777,11 @@ async function renderTalk(sessionId) {
       if (token !== routeToken || revision !== timelineRevision) {
         return;
       }
+      if (data.agent === "agy" && (data.reason === "agyConversationChanged" ||
+          !sameAgyTarget(agyWriteTarget(sessionId, data), composer.agyTarget()))) {
+        refreshQueued = true;
+        return;
+      }
       paintData(data, { reservations: latestReservations }, true, anchors);
     } catch (error) {
       historyLoadFailed = true;
@@ -8182,14 +8798,45 @@ async function renderTalk(sessionId) {
     }
   };
 
-  const refresh = async (queueIfBusy = false) => {
-    if (refreshing || loadingOlder || anchorRestorePending || token !== routeToken) {
+  const recoverAgyReplacement = async () => {
+    const overview = await fetchJson("api/overview");
+    if (token !== routeToken) return true;
+    const route = agyReplacementRoute(overview, sessionId);
+    if (route === undefined || route === window.location.hash) return false;
+    if (!composer.persistAgyDraft()) return false;
+    if (route) {
+      const replacementTalk = route.match(/^#\/talk\/([A-Za-z0-9_-]+)$/);
+      if (replacementTalk && !transferAgyDraft(sessionId, replacementTalk[1])) return false;
+      window.location.replace(route);
+    } else {
+      talkClosed = true;
+      clearPolling();
+      askCard.stop();
+      activeTalkView = null;
+      closePane.retire();
+      composer.quickCommandsCleanup();
+      composer.remove();
+      view.querySelector(".topbar-actions")?.replaceChildren();
+      const notice = node("div", "state-message", stringFor("agyTabClosed"));
+      notice.setAttribute("role", "status");
+      content.replaceChildren(notice);
+      const saved = readComposerDraft(composerDraftKey("talk", sessionId));
+      if (saved) content.append(recoveredAgyDraft(saved));
+    }
+    return true;
+  };
+
+  const refresh = async (queueIfBusy = false, conversationChanged = false) => {
+    if (token !== routeToken || talkClosed) return;
+    if (conversationChanged) recoveringAgyReplacement = true;
+    if (refreshing || loadingOlder || anchorRestorePending) {
       if (queueIfBusy && token === routeToken) {
         refreshQueued = true;
       }
       return;
     }
     refreshing = true;
+    const recoveryRead = recoveringAgyReplacement;
     const revision = ++timelineRevision;
     try {
       const [data, reservationData] = await Promise.all([
@@ -8197,17 +8844,27 @@ async function renderTalk(sessionId) {
         fetchJson(`api/reservations?session=${encodeURIComponent(sessionId)}`)
           .catch((error) => ({ reservations: latestReservations, error })),
       ]);
-      latestSendSnapshot = { data };
-      settleSendSnapshot(latestSendSnapshot);
       if (token !== routeToken || revision !== timelineRevision) {
         return;
       }
+      fullReadRevision++;
+      if (recoveryRead) recoveringAgyReplacement = false;
+      latestSendSnapshot = { data };
+      settleSendSnapshot(latestSendSnapshot);
       paintData(data, reservationData);
       fetchNotice(content, null);
     } catch (error) {
       settleSendSnapshot({ error });
       if (token !== routeToken || revision !== timelineRevision) {
         return;
+      }
+      if (recoveringAgyReplacement && error.status === 404) {
+        try {
+          if (await recoverAgyReplacement()) return;
+        } catch (overviewError) {
+          if (token === routeToken) fetchNotice(content, overviewError);
+          return;
+        }
       }
       if (firstPaint) {
         timeline.replaceChildren(node("div", "state-message error", fetchErrorText(error)));
@@ -8243,15 +8900,17 @@ async function renderTalk(sessionId) {
     () => maxTranscriptCursor(transcriptEvents),
     () => latestSendSnapshot || firstSendSnapshot
   );
+  if (agyRoute) composer.setCapabilities({ agent: "agy" });
   // Answered: the card is gone and the conversation is read again.
-  const askCard = talkAskCard(sessionId, token, view, composer, () => void refresh(true));
+  const askCard = talkAskCard(sessionId, token, view, composer, (changed) => void refresh(true, changed));
   activeAskCard = askCard;
   const newMessages = node("button", "talk-new-messages", stringFor("newMessages"));
   newMessages.type = "button";
   newMessages.hidden = true;
   newMessages.addEventListener("click", () => scrollTalkToBottom(token, { smooth: true }));
   composer.append(newMessages);
-  activeTalkView = { sessionId, token, paint: paintTimeline, delivered: markDelivered, refresh, status: () => currentStatus };
+  activeTalkView = { sessionId, token, composer, paint: paintTimeline,
+    delivered: markDelivered, refresh, status: () => currentStatus };
   view.append(composer);
   const closePane = closePaneButton(sessionId);
   view.querySelector(".topbar-actions").append(closePane);
@@ -8264,8 +8923,7 @@ async function renderTalk(sessionId) {
       }
     });
   }
-  const cached = readDataCache(cacheName);
-  if (cached) {
+  if (canPaintTalkCache(knownTab, cached)) {
     paintData(cached.data, cached.reservations, false, null, true);
     showCachedData(cacheName);
   } else {
@@ -8278,19 +8936,32 @@ async function renderTalk(sessionId) {
   watchDetailOverview("talk", sessionId, 2000, (status) => {
     currentStatus = status;
     decorateAgentHeader(view, overviewDetail.data.title, currentAgent, currentStatus, currentSessionStatus);
-    if (currentAgent === "claude") askCard.statusChanged(currentStatus);
+    if (currentAgent === "claude" || currentAgent === "agy") askCard.statusChanged(currentStatus);
     thinkingState = updateThinkingState(thinkingState, currentStatus, latestAssistantKey());
     paintTimeline();
   });
   await refresh();
-  if (token !== routeToken) {
+  if (token !== routeToken || talkClosed) {
     return;
   }
-  if (currentAgent === "claude") askCard.open();
+  if (currentAgent === "claude" || currentAgent === "agy") askCard.open();
   startPolling(() => refresh(true), 2000);
   if (source === "transcript") {
     startTalkWait(sessionId, maxTranscriptCursor(transcriptEvents), (data) => {
       if (token !== routeToken) return;
+      if (currentAgent === "agy" || data.agent === "agy") {
+        const snapshot = agyWaitSnapshot(sessionId, latestSendSnapshot.data, data);
+        if (!snapshot) {
+          composer.setCapabilities({ agent: "agy" });
+          askCard.agyChanged();
+          void refresh(true);
+          return false;
+        }
+        latestSendSnapshot = { data: snapshot };
+        paintData(snapshot, { reservations: latestReservations });
+        if (data.changed || data.source === "terminal") void refresh(true);
+        return;
+      }
       // A wait carries transcript fields only. Preserve live identity/status,
       // merge every appended event, and paint without awaiting metadata I/O.
       if (data.agentSessionId && latestSendSnapshot.data.agentSessionId &&
@@ -8302,7 +8973,8 @@ async function renderTalk(sessionId) {
         sessionStatus: data.sessionStatus, status: currentStatus, readStatus: currentStatus };
       paintData(snapshot, { reservations: latestReservations });
       if (data.changed) void refresh(true);
-    });
+    }, () => ({ agy: currentAgent === "agy", revision: fullReadRevision,
+      identity: transcriptIdentity, cursor: maxTranscriptCursor(transcriptEvents) }));
   }
   syncLaneTicker(sessionId, token, tickLaneClocks);
 }
@@ -10015,7 +10687,9 @@ if (typeof module !== "undefined" && module.exports) {
     layoutPanePosition,
     displaySeatTitle,
     askAnswerBody,
+    askFreeRow,
     askFromPayload,
+    askIdentity,
     askInitialSelection,
     askVisibleOptions,
     WINDOWS_PATH_RE,
@@ -10089,6 +10763,11 @@ if (typeof module !== "undefined" && module.exports) {
     validAgent,
     terminalComposer,
     talkComposer,
+    agyWriteTarget,
+    agyCapabilities,
+    canPaintTalkCache,
+    keepTalkTranscript,
+    reusableAgyAsk,
     optimisticBubble,
     sessionStatusView,
     renderTalk,

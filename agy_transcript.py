@@ -464,6 +464,19 @@ def _unknown_types(db, key):
     return result
 
 
+def _shown(event: dict) -> dict | None:
+    """The event as the talk shows it, like those of Claude Code and Codex: tools are only counted,
+    and thinking and tool output are left out (owner 2026-12-11)."""
+    if event["kind"] == "message":
+        return event
+    if event["kind"] == "subagentRequest":
+        # Written by agy or by another agent, not by the person. Both clients fold this tag away.
+        return {**event, "text": f"<task-notification>\n{event['text']}\n</task-notification>"}
+    if event["kind"] in {"toolCall", "subagentCall"}:
+        return {**event, "text": "", "tool": {"name": event["tool"]["name"]}}
+    return None
+
+
 def page(path: Path, *, limit: int = 50, before: int | None = None, after: int | None = None,
          work_dir: Path | None = None) -> dict:
     if not 1 <= limit <= 50 or (before is not None and after is not None):
@@ -486,8 +499,9 @@ def page(path: Path, *, limit: int = 50, before: int | None = None, after: int |
             idx = row[0]
             if type(idx) is not int or not 0 <= idx < _CURSOR_BLOCK // _CURSOR_STEP:
                 raise RecordError("agyRecordUnsupported")
-            step = _events(row)
-            positioned = [(base + idx * _CURSOR_STEP + n, event) for n, event in enumerate(step)]
+            # A cursor counts every event of the step, shown or not, so it stays the same across versions.
+            positioned = [(base + idx * _CURSOR_STEP + n, event)
+                          for n, event in enumerate(map(_shown, _events(row))) if event is not None]
             for cursor, event in (positioned if forward else reversed(positioned)):
                 if boundary is None or (cursor > boundary if forward else cursor < boundary):
                     events.append({**event, "cursor": str(cursor)})
@@ -557,3 +571,10 @@ def _first_request(path: Path, fingerprint: tuple, work_dir: Path | None) -> str
 
 def first_request(path: Path, *, work_dir: Path | None = None) -> str:
     return _first_request(path, stamp(path), work_dir)
+
+
+def began(path: Path, *, work_dir: Path | None = None) -> str | None:
+    """When the first step of the conversation was taken."""
+    with read_snapshot(path, work_dir=work_dir) as db:
+        row = db.execute(f"SELECT {_COLUMNS} FROM steps ORDER BY idx LIMIT 1").fetchone()
+        return _timestamp(_step(row)[1], 1) if row is not None else None

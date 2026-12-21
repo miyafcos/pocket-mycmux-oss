@@ -8,11 +8,11 @@ English: A local server and PWA for viewing and interacting with mycmux sessions
 
 ## この版について
 
-非公開版 pocket-mycmux の 5f0c193 (2026-12-14) に基づく 2026-12-18 時点のソースです。公開に向けて、作者の接続先・個人のフォルダ・メールとリサーチの業務連携・実データを外しています。iPhoneのネイティブアプリは、対になる [pocket-ios-oss](https://github.com/miyafcos/pocket-ios-oss) (非公開版 pocket-ios の 87b87d9、2026-12-15 に基づく 2026-12-18 時点の版) です。どちらもソースの公開であり、ビルド済みアプリや配布サービスではありません。
+2026-12-21 時点のサーバーです。この版では、スマートフォンからのモデルと推論の深さの切り替え、起動直後のメッセージの保留と送信、新しいフォルダを信頼するかどうかの確認に対応しました。公開に向けて、作者の接続先・個人のフォルダ・メールとリサーチの業務連携・実データを外しています。iPhoneのネイティブアプリは、対になる [pocket-ios-oss](https://github.com/miyafcos/pocket-ios-oss) (非公開版 pocket-ios の 87b87d9、2026-12-15 に基づく 2026-12-18 時点の版) です。どちらもソースの公開であり、ビルド済みアプリや配布サービスではありません。
 
 ## 必要な環境
 
-Python 3.12、利用者自身のmycmux、Tailscaleを想定しています。Python標準ライブラリを中心に構成していますが、Windowsでは `zoneinfo` 用の時刻データが必要です。`ZoneInfoNotFoundError` が出る環境にはPythonの `tzdata` パッケージを別途用意してください。テストにはpytestが必要です。
+Python 3.12、利用者自身のmycmux、Tailscaleを想定しています。時刻データがないWindows環境でも起動できます。利用状況の時刻表示には、その場合も日本標準時 (UTC+9) を使います。テストにはpytestとNode.jsが必要です。
 
 mycmuxの制御APIと認証を利用できることが前提です。Windows用のversioned CLIを同梱し、macOSでは `~/mycmux/scripts/mycmux_agent_cli.py` を既定とします。場所が異なる場合は後述の `bridgeCli` を設定します。
 
@@ -54,16 +54,15 @@ python server.py --state-dir "C:/Users/example/PocketState" --port 8994
 
 ## 検証
 
-公開用の既定設定とサービス生成を、実サーバーのimportを避けた単体テストで確認できます。
+公開用の既定設定、サービスの生成、モデルの切り替え、フォルダの確認画面、メッセージの表示をテストできます。起動試験では一時フォルダとループバック上の空きポートを使い、試験用のサーバーを起動して終了します。
 
 ```powershell
 python -m pytest --noconftest -p no:cacheprovider tests/ -q
 node tests/test_public_hub.mjs
+node tests/test_public_queue.mjs
 ```
 
-2026-12-18の更新時 (元は pocket-mycmux 5f0c193) には、上のpytest (31件) とNodeの試験が通ることに加え、全 `.py` の構文確認、空のhomeと状態フォルダでの `server.py`・`push_service.py`・`desk_view.py`・`agy_*.py` のimport確認 (サーバーは起動していません)、作業ツリー全体の秘密・個人名・私的な接続先の正規表現走査 (ヒット全件を確認し、鍵・token値・実在のホスト名・IP・メール・個人パスが無いことを確認) を行いました。一方、更新版ではサーバーの起動と終了、実際のAPI呼び出し、iPhoneアプリとのペアリング、APNsの実配信、macOSでの動作は確認していません。
-
-公開準備時にはこれらの試験に加え、人工のhome・Tailscale応答、実通信と実プロセス起動の遮断下で、loopbackの空きポートへの起動と終了を確認しました。メール・リサーチサービスが生成されないことも確認しています。これは全API、認証、CSRF、実機ペアリング、アカウント切替の完全な監査ではありません。
+試験には架空の会話と画面を使います。iPhoneとのペアリング、実際の端末への入力、アカウント切替、プッシュ通知の配信、macOSでの動作は、利用する環境で別途確認してください。
 
 ## ライセンスと報告
 

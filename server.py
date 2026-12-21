@@ -53,7 +53,10 @@ from typing import Any, Callable, Literal
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 import pad_service
+import process_args
 import quota_service
+import seat_spec
+import seat_switch
 import hermes_bridge
 import hermes_images
 import upload_service
@@ -626,12 +629,36 @@ CODEX_TRANSCRIPT_ROOT = Path.home() / ".codex" / "sessions"
 AGY_HOME = Path.home() / ".gemini" / "antigravity-cli"
 AGY_TRANSCRIPT_ROOT = AGY_HOME / "conversations"
 AGY_LOG_ROOT = Path(os.environ.get("POCKET_AGY_LOG_DIR") or AGY_HOME / "log")
+AGY_SETTINGS = AGY_HOME / "settings.json"
+AGY_EXE = Path(os.environ.get("POCKET_AGY_EXE") or shutil.which("agy")
+               or Path.home() / "AppData" / "Local" / "agy" / "bin" / "agy.exe")
+#: How long one answer of `agy models` is offered before it is read again.
+AGY_MODELS_SECONDS = 24 * 60 * 60
+#: The rows Codex's own /model shows; Codex keeps this file current itself.
+CODEX_MODELS_CACHE = Path.home() / ".codex" / "models_cache.json"
+CODEX_CONFIG = Path.home() / ".codex" / "config.toml"
+#: How long a switch that was typed may take to show in the seat's own record.
+SPEC_CONFIRM_SECONDS = 4.0
+#: claude-codex may ask "Switch model?" first, and answers a command over a few redraws.
+SPEC_COMMAND_SECONDS = 8.0
 AGY_LOGS = agy_binding.ConversationLogs()
 AGY_INPUT_SETTLE_SECONDS = 0.15
+#: A seat whose status keeps changing refuses each Enter. After these the body waits for the operator.
+AGY_ENTER_TRIES = 3
 AGY_STATUS_RETRY_WINDOW_SECONDS = 0.25
+#: With the seat's keys and its log both still this long, no earlier input is on its way.
+AGY_QUIET_SECONDS = 2.0
+#: Fresh readings of a seat that could not be written to yet, together longer than AGY_QUIET_SECONDS.
+AGY_SEND_TRIES = 7
+AGY_SEND_PAUSE_SECONDS = 0.3
+#: A caller that gives its sends no key means the same message when it repeats the text this soon.
+AGY_REPEAT_SECONDS = 25
+#: A launch keeps its first messages before its CLI is up; a busy PC takes this long to start one.
+LAUNCH_START_SECONDS = 180
 # This installed Web build reuses its operation key on a manual retry.
 AGY_LEGACY_WEB_RETRY_BUILD = "d276006b"
 TERMINAL_TALK_AGENTS = frozenset({"agy", "codex"})
+SPEC_SWITCH_KINDS = frozenset({"antigravity", "claude-codex", "codex"})
 TALK_AGENTS = TERMINAL_TALK_AGENTS | {"claude"}
 MYCMUX_RUNTIME_ROOT = Path(
     os.environ.get("MYCMUX_RUNTIME_DIR") or Path.home() / ".mycmux"
@@ -788,9 +815,7 @@ SEND_CONFIRM_READ_LIMIT = 8 * 1024 * 1024
 #: when only the screen read after it was inconclusive. A refused or unconfirmed
 #: write ("enter delivery was not confirmed", "bridgeUnavailable") still fails at
 #: once, so the phone can resend.
-#: Reasons mycmux gives when a guarded write is refused before any byte is written
-#: (socket.rs stale_send_text_result, terminal.rs write_to_session_guarded).
-GUARD_STALE_REASONS = frozenset({"attention_id", "session_epoch", "session_revision", "input_revision"})
+#: deliver_to_tab's answer to a write mycmux turned away before its first byte (_refused_unwritten).
 GUARD_STALE_DELIVERY = "guarded write was stale"
 #: Fresh reads and writes after a stale refusal, before the send fails as unconfirmed.
 SEND_STALE_RETRIES = 2
@@ -1173,7 +1198,7 @@ DEFAULT_LAUNCH_PLACEMENT = "front"
 # Mirrors sanitizeLaunchSpecValue in src/lib/agentCatalog.ts and sanitized_model
 # in src-tauri/src/ai/mod.rs: the first character must be alphanumeric so the
 # value can never be read as a second flag by the CLI it is handed to.
-LAUNCH_SPEC_VALUE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+LAUNCH_SPEC_VALUE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
 
 # The launcher menu, mirrored from src/lib/agentCatalog.ts so the phone offers
 # exactly what the desktop launcher offers. tests/test_launch_catalog.py reads
@@ -1261,12 +1286,21 @@ LAUNCH_TARGETS = frozenset(
 )
 
 
+#: Rows whose models the CLI itself can name; the kinds are SeatSpecService's.
+LAUNCH_LIST_KINDS = {"codex": "codex", "claude-codex": "claude-codex", "agy": "antigravity"}
+
+
 def launch_agent_entry(target: str) -> dict[str, Any] | None:
     return next((entry for entry in LAUNCH_AGENTS if entry["target"] == target), None)
 
 
-def launch_agent_rows() -> list[dict[str, Any]]:
-    """The menu as the phone reads it, models and efforts spelled out."""
+def launch_agent_rows(seats: "SeatSpecService | None" = None) -> list[dict[str, Any]]:
+    """The menu as the phone reads it, models and efforts spelled out.
+
+    `seats` gives the models a CLI offers today, each with its own efforts, and what it starts
+    on when the phone picks nothing ("pcDefault"). The table above stands in where it has none:
+    it follows mycmux's menu, and lags behind the CLIs.
+    """
     rows: list[dict[str, Any]] = [
         {
             "target": SHELL_TARGET,
@@ -1278,23 +1312,36 @@ def launch_agent_rows() -> list[dict[str, Any]]:
             # happens to omit.
             "acceptsSpec": False,
             "tracksSession": False,
+            "keepsFirstMessage": False,
         }
     ]
     for entry in LAUNCH_AGENTS:
+        kind = LAUNCH_LIST_KINDS.get(entry["target"])
+        models = seats.models(kind, wait=False) if seats is not None and kind else []
+        offered = seat_spec.offered(models)
+        pc_default = seats.pc_default(kind, models) if models else None
         rows.append(
             {
                 "target": entry["target"],
                 "label": entry["label"],
                 "models": [
-                    {"value": value, "label": label} for value, label in entry["models"]
+                    {"value": row.pop("id"), **row} for row in offered
+                ] or [
+                    # Every name mycmux lists for agy has its effort in it, so none goes beside it.
+                    {"value": value, "label": label, **({"efforts": []} if entry["target"] == "agy" else {})}
+                    for value, label in entry["models"]
                 ],
-                "efforts": list(entry["efforts"]),
+                "efforts": (seat_spec.ordered(effort for row in offered for effort in row["efforts"])
+                            or list(entry["efforts"])),
                 # A row with no cli takes no model / effort flags anywhere in the
                 # chain, so the phone must not offer the free-text field either.
                 "acceptsSpec": "cli" in entry,
                 # Only these end up with a Claude session id a talk screen can
                 # open; the rest launch and are read as terminals.
                 "tracksSession": entry.get("agentKind") == "claude",
+                # A message to the new seat can be handed over at once (POST /launch/reservations), so the
+                # phone may open its talk while the PC still starts it.
+                "keepsFirstMessage": entry["target"] in {"claude", "claude-codex"} | TERMINAL_TALK_AGENTS,
                 **(
                     {"defaultModel": entry["defaultModel"]}
                     if "defaultModel" in entry
@@ -1305,6 +1352,7 @@ def launch_agent_rows() -> list[dict[str, Any]]:
                     if "defaultEffort" in entry
                     else {}
                 ),
+                **({"pcDefault": pc_default} if pc_default else {}),
             }
         )
     return rows
@@ -1337,8 +1385,11 @@ CLAUDE_PROMPT_LINE_RE = re.compile(r"^\s*\u276f")
 SHELL_PROMPT_LINE_RE = re.compile(
     r"^\s*(?:PS\s+[^>\r\n]*>|[A-Za-z]:\\[^>\r\n]*>|[$#>])\s*$"
 )
+#: The same prompts with a command typed after them.
+SHELL_ROW_RE = re.compile(r"^\s*(?:PS\s+[^>\r\n]*>|[A-Za-z]:\\[^>\r\n]*>|[$#>](?:\s|$))")
+#: U+00BB is the prompt Codex 0.177 draws at ultra effort (captured 2026-12-20).
 CODEX_PROMPT_LINE_RE = re.compile(
-    r"^\s*\u203a(?:\s|$)"
+    r"^\s*[\u203a\u00bb](?:\s|$)"
 )
 # DAN2F 1c: exact empty-prompt text captured by the mother lane on Codex 0.154.0.
 CODEX_EMPTY_PROMPT_TEXT = "Ask Codex to do anything"
@@ -1866,6 +1917,13 @@ class ReservationError(RuntimeError):
         super().__init__(reason)
         self.status = status
         self.reason = reason
+
+
+class CodexConversationChanged(BridgeError):
+    """The tab's Codex is in another conversation than the one a message was kept for."""
+
+    def __init__(self):
+        super().__init__("sessionNotAllowed")
 
 
 class AgyConversationChanged(ReservationError):
@@ -2730,6 +2788,34 @@ def _account_request(bridge):
     return unavailable
 
 
+def _claude_codex_turn(tab: dict[str, Any]) -> dict[str, Any]:
+    """The last turn of a claude-codex seat as its transcript has it ("turn", "turnAt"); {} for any other seat.
+
+    claude-codex runs without the hooks that tell mycmux that a turn ended or a question opened, so a
+    live seat stays "working" for good (2026-12-20).
+    """
+    if tab_app_kind(tab) != "claude-codex":
+        return {}
+    session_id = _claude_session_id(tab)
+    path = find_transcript(session_id, cache_absence=True) if session_id else None
+    if path is None:
+        return {}
+    try:
+        info = path.stat()
+        line = _transcript_last_line(session_id, path, info.st_size, info.st_mtime_ns) or {}
+    except OSError:
+        return {}
+    since, at = _run_started(tab, "claude-codex"), line.get("turnAt")
+    if since is not None and at is not None and at < since * 1000:
+        return {**line, "turn": "ended"}  # cut off with the run before this one
+    return line
+
+
+def _claude_codex_state(tab: dict[str, Any]) -> str | None:
+    """idle or waiting for a claude-codex seat mycmux calls working. None: a turn is open, or it is another CLI."""
+    return {"ended": "idle", "asking": "waiting"}.get(_claude_codex_turn(tab).get("turn"))
+
+
 def _feed_tab(tab: Any, sessions: dict[str, Any] | None) -> Any:
     if (not isinstance(tab, dict) or sessions is None or
             _status_value(tab.get("type") or "terminal") != "terminal" or
@@ -2738,6 +2824,8 @@ def _feed_tab(tab: Any, sessions: dict[str, Any] | None) -> Any:
     session_id = tab.get("sessionId")
     status = sessions.get(session_id, {}) if isinstance(session_id, str) else {}
     state = status.get("ui_state")
+    if state == "working":
+        state = _claude_codex_state(tab) or state
     observed = isinstance(state, str) and state in {"working", "waiting", "done", "idle"}
     return {**tab, "uiState": state if observed else None,
             "agentStatus": state if observed else None, "processStatus": None,
@@ -3138,6 +3226,24 @@ def find_transcript(session_id: str, *, cache_absence: bool = False) -> Path | N
     return found
 
 
+#: "Set model to `Sonnet 5.5` and saved as your default for new sessions <dot> `max` effort for this session only"
+#: "Set model to `OpenCode Go <dot> GLM-5.3` and saved as your default for new sessions" (<dot> is U+00B7)
+_SET_MODEL_RE = re.compile(
+    r"\bSet model to\s+(?P<name>\S.*?)"
+    r"(?=\s+and saved as\b|\s+for this session\b|\s+\(|\s+(?:with|\u00b7)\s+\w+\s+effort\b|\s*$)", re.MULTILINE)
+_SET_EFFORT_RE = re.compile(r"(?:Set effort(?: level)? to|with|\u00b7)\s+(low|medium|high|xhigh|max|ultra)\b")
+
+
+def _model_id_from_label(label: str) -> str:
+    """The id replies will carry for a name a CLI prints: Sonnet 5.5 is claude-sonnet-5-5."""
+    claude = re.fullmatch(r"(?:Claude )?([A-Za-z]+) (\d+(?:\.\d+)?)", label)
+    if claude:
+        return f"claude-{claude[1].lower()}-{claude[2].replace('.', '-')}"
+    if re.fullmatch(r"GPT-[\d.]+(?:[ -]\w+)*", label, re.IGNORECASE):
+        return label.lower().replace(" ", "-")
+    return label
+
+
 def _session_status_from_record(record: Any) -> dict[str, Any] | None:
     if not isinstance(record, dict):
         return None
@@ -3153,12 +3259,15 @@ def _session_status_from_record(record: Any) -> dict[str, Any] | None:
             output = re.fullmatch(r"\s*<local-command-stdout>(.*?)</local-command-stdout>\s*", part, re.DOTALL)
             if output is None:
                 continue
-            text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]|[*_]", "", output[1])
-            model_change = re.search(r"\bSet model to\s+([A-Za-z0-9.-]+)", text)
-            effort_change = re.search(r"(?:Set effort(?: level)? to|with)\s+(low|medium|high|xhigh|max|ultra)\b", text)
+            text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]|[*_`]", "", output[1])
+            model_change = _SET_MODEL_RE.search(text)
+            effort_change = _SET_EFFORT_RE.search(text)
             if model_change or effort_change:
-                exact_model = re.search(r"\bclaude-[A-Za-z0-9.-]+", text)
-                return {"model": (exact_model[0] if exact_model else model_change[1]) if model_change else None,
+                model = None
+                if model_change:
+                    exact_model = re.search(r"\bclaude-[A-Za-z0-9.-]+", text)
+                    model = exact_model[0] if exact_model else _model_id_from_label(model_change["name"])
+                return {"model": model,
                         "effort": effort_change[1] if effort_change else None,
                         "contextTokens": None, "at": record.get("timestamp")}
         return None
@@ -3190,27 +3299,47 @@ def _session_status_from_record(record: Any) -> dict[str, Any] | None:
     }
 
 
+def _run_started(tab: dict[str, Any], kind: str) -> float | None:
+    """When the claude-codex in this tab started; None for any other seat. Resumed on the PC it starts on
+    its launcher's model, so what the conversation names before this is not what the seat runs on."""
+    started = tab.get("processStatusAt")
+    return started / 1000 if kind == "claude-codex" and type(started) is int else None
+
+
+def _earlier_run(status: dict[str, Any], observed: dict[str, Any], since: float | None) -> bool:
+    """Whether `observed` is from before the run that began at `since`. It still says how full the context is."""
+    if since is None or (_parse_timestamp(observed["at"]) or 0) >= since:
+        return False
+    status["at"] = status["at"] or datetime.fromtimestamp(since, timezone.utc).isoformat()
+    if status["contextTokens"] is None:
+        status["contextTokens"] = observed["contextTokens"]
+    return True
+
+
 def transcript_session_status(
     session_id: str,
     block_bytes: int = TRANSCRIPT_BLOCK_BYTES,
+    since: float | None = None,
 ) -> dict[str, Any] | None:
-    return _read_session_status(find_transcript(session_id), "claude", block_bytes)
+    """`since`: see _run_started."""
+    return _read_session_status(find_transcript(session_id), "claude", block_bytes, since)
 
 
-def _read_session_status(path: Path | None, agent: str, block_bytes: int) -> dict[str, Any] | None:
+def _read_session_status(path: Path | None, agent: str, block_bytes: int, since: float | None = None) -> dict[str, Any] | None:
     if path is None:
         return None
     if block_bytes < 1:
         raise ValueError("invalid transcript status scan configuration")
     try:
         size, mtime = _growth_stamp(path, agent)
-        return dict(_cached_session_status(os.fspath(path), size, mtime, agent, block_bytes))
+        return dict(_cached_session_status(os.fspath(path), size, mtime, agent, block_bytes, since))
     except OSError:
         return None
 
 
 @lru_cache(maxsize=256)
-def _cached_session_status(path: str, size: int, mtime: int, agent: str, block_bytes: int) -> dict[str, Any]:
+def _cached_session_status(path: str, size: int, mtime: int, agent: str, block_bytes: int,
+                           since: float | None = None) -> dict[str, Any]:
     status = {"model": None, "effort": None, "contextTokens": None, "at": None}
     parser = _codex_session_status_from_record if agent == "codex" else _session_status_from_record
     with Path(path).open("rb") as handle:
@@ -3238,13 +3367,23 @@ def _cached_session_status(path: str, size: int, mtime: int, agent: str, block_b
                 observed = parser(record)
                 if observed is None:
                     continue
-                # An older model's effort cannot describe a newer model.
-                if status["model"] and observed["model"] and status["model"] != observed["model"]:
+                reply = record.get("type") == "assistant"
+                if _earlier_run(status, observed, since):
+                    if status["contextTokens"] is not None:
+                        return status
+                    continue
+                # The effort an older model replied with cannot describe a newer model. One chosen by
+                # command holds for every model of the session, and a switch leaves the context as it was.
+                if (status["model"] and observed["model"] and status["model"] != observed["model"]
+                        and (reply or agent == "codex")):
+                    if reply and status["contextTokens"] is None:
+                        status["contextTokens"] = observed["contextTokens"]
                     return status
                 for key in status:
                     if status[key] is None and observed[key] is not None:
                         status[key] = observed[key]
-                if status["model"] and status["effort"]:
+                # Commands alone can name both; the last reply still has the context.
+                if status["model"] and status["effort"] and (reply or agent == "codex"):
                     return status
     return status
 
@@ -3906,9 +4045,13 @@ _CODEX_TEXT_CONTROLS = re.compile(
 
 
 def _codex_session_status_from_record(record: Any) -> dict[str, Any] | None:
-    if not isinstance(record, dict) or record.get("type") != "turn_context":
+    if not isinstance(record, dict) or record.get("type") not in {"turn_context", "event_msg"}:
         return None
     payload = record.get("payload")
+    if record["type"] == "event_msg":
+        # Codex 0.177 writes the new pair at the moment /model changes it.
+        payload = (payload.get("thread_settings") if isinstance(payload, dict)
+                   and payload.get("type") == "thread_settings_applied" else None)
     if not isinstance(payload, dict):
         return None
     collaboration = payload.get("collaboration_mode")
@@ -3929,6 +4072,12 @@ def codex_session_status(session_id: str, block_bytes: int = TRANSCRIPT_BLOCK_BY
     return status if status and (status["model"] or status["effort"]) else None
 
 
+#: What Codex itself records as a message of the person: AGENTS.md and the surroundings before the first turn, a note
+#: about a turn that was stopped, and the tags round a picture, which the words name already ("[Image #1]").
+_CODEX_ASIDE = re.compile(r"\s*(?:# AGENTS\.md instructions\b[^\n<]*\s*<INSTRUCTIONS>|<environment_context>|<turn_aborted>"
+                          r"|(?:<image name=[^\n]*>|</image>)\s*$)")
+
+
 def _codex_conversation_event(record: Any, text_limit: int | None = MAX_EVENT_TEXT) -> dict[str, Any] | None:
     if not isinstance(record, dict) or record.get("type") != "response_item":
         return None
@@ -3944,7 +4093,8 @@ def _codex_conversation_event(record: Any, text_limit: int | None = MAX_EVENT_TE
         return None
     text = "\n".join(block["text"] for block in content
         if isinstance(block, dict) and isinstance(block.get("text"), str)
-        and block.get("type") in {None, "text", "input_text", "output_text"})
+        and block.get("type") in {None, "text", "input_text", "output_text"}
+        and not (message["role"] == "user" and _CODEX_ASIDE.match(block["text"])))
     text = _CODEX_TEXT_CONTROLS.sub("", text).strip()
     if message["role"] == "user":
         text = _clean_user_text(text)
@@ -4008,20 +4158,42 @@ def resolve_terminal_talk_tab(session_id, listing, launch_kinds_by_tab=None):
     return resolve_codex_talk_tab(session_id, listing, launch_kinds_by_tab)
 
 
-def _agy_process(tab, bridge=None, snapshot=None):
-    if _status_value(tab.get("liveAgentKind")) not in {"agy", "antigravity"}:
-        return None
-    sid = tab["sessionId"]
-    if snapshot is None:
-        try:
-            snapshot = bridge("status", "--session", sid) if bridge is not None else None
-        except BridgeError:
+def _runs_agy(tab):
+    return _status_value(tab.get("liveAgentKind")) in {"agy", "antigravity"}
+
+
+#: (terminal session, start of its CLI) -> the process of that CLI, where status names another one
+_STARTED_AGAIN: dict[tuple[str, int], int] = {}
+
+
+def _seat_process(tab, snapshot):
+    """The process of the Codex or agy in this tab.
+
+    When one was started again between two looks of mycmux, 10 to 20 seconds apart, `status` names the process
+    before it for as long as the new one runs (2026-12-21). The tab has the second in which that one started.
+    """
+    process, started = agy_binding.process_for(snapshot, tab["sessionId"]), tab.get("processStatusAt")
+    if process is None or type(started) is not int or process.started == started:
+        return process
+    key = (tab["sessionId"], started)
+    if key not in _STARTED_AGAIN:
+        found: dict[str, list[int]] = {}
+        for pid in process_args.started_in(started // 1000):
+            program = process_args.running(pid, started // 1000)
+            if program and (program[0] == "agy" if _runs_agy(tab) else _named_codex(tab) and _is_codex(*program)):
+                found.setdefault(program[0], []).append(pid)
+        # Codex from npm is two of them, node with codex.js and codex.exe under it.
+        pids = found.get("codex") or next(iter(found.values()), [])
+        if len(pids) != 1:
             return None
-    proc = agy_binding.process_for(snapshot, sid)
-    started = tab.get("processStatusAt")
-    if proc is not None and type(started) is int and proc.started != started:
-        return None
-    return proc
+        if len(_STARTED_AGAIN) >= 256:
+            _STARTED_AGAIN.clear()
+        _STARTED_AGAIN[key] = pids[0]
+    return agy_binding.Process(_STARTED_AGAIN[key], started)
+
+
+def _agy_process(tab, snapshot):
+    return _seat_process(tab, snapshot) if _runs_agy(tab) else None
 
 
 @dataclass(frozen=True)
@@ -4041,8 +4213,39 @@ class AgyBinding:
                 raise AgyConversationChanged(self)
 
 
+#: PTY session -> ((process, log, input count), since when they have stood still)
+_AGY_STILL: dict[str, tuple[tuple[Any, ...], float]] = {}
+_AGY_STILL_LOCK = threading.Lock()
+
+
+def _agy_is_quiet(session_id, process, log, input_revision):
+    """Whether the keys written to the seat and the inputs in its log have both stood still.
+
+    The two counts part for good with every input the log does not list: a slash command, a
+    key on the PC, a line another server sent. Only one still on its way matters to a receipt.
+    """
+    seen, now = (process.token, log.identity, log.input_count, input_revision), time.monotonic()
+    with _AGY_STILL_LOCK:
+        held = _AGY_STILL.get(session_id)
+        if held is None or held[0] != seen:
+            held = _AGY_STILL[session_id] = (seen, now)
+        return now - held[1] >= AGY_QUIET_SECONDS
+
+
+def _agy_settled(session_id, process, log, input_revision):
+    """The seat answered the input at this revision, so it has taken in everything before it too."""
+    with _AGY_STILL_LOCK:
+        _AGY_STILL[session_id] = ((process.token, log.identity, log.input_count, input_revision),
+                                  time.monotonic() - AGY_QUIET_SECONDS)
+
+
 def _agy_binding(tab, bridge=None, *, snapshot=None):
-    process = _agy_process(tab, bridge, snapshot)
+    if snapshot is None and bridge is not None and _runs_agy(tab):
+        try:
+            snapshot = bridge("status", "--session", tab["sessionId"])
+        except BridgeError:
+            return AgyBinding(None, None)
+    process = _agy_process(tab, snapshot)
     if process is None:
         return AgyBinding(None, None)
     mapping = _pane_session_fields(tab)
@@ -4051,6 +4254,10 @@ def _agy_binding(tab, bridge=None, *, snapshot=None):
     log = AGY_LOGS.observe(AGY_LOG_ROOT, process)
     if log is None:
         return AgyBinding(process, mapped)
+    # What the talk screen's own polling sees counts towards the quiet time.
+    revision = snapshot["sessions"][0].get("input_revision")
+    if type(revision) is int:
+        _agy_is_quiet(tab["sessionId"], process, log, revision)
     if value is not None and (mapped is None or mapped != log.conversation):
         return AgyBinding(process, None, log, conflict=True)
     return AgyBinding(process, log.conversation, log)
@@ -4060,9 +4267,19 @@ def _has_agy_expectation(payload):
     return "expectedAgentSessionId" in payload or "expectedAgentProcess" in payload
 
 
-def _resolve_agy_write_tab(session_id, bridge):
+def _no_cli(tab):
+    """Nothing but the shell runs in this tab, as far as mycmux can see."""
+    live = _status_value(tab.get("liveAgentKind"))
+    return live in {"none", "shell", "powershell", "terminal"} or (
+        not live and type(tab.get("processStatusAt")) is int and tab.get("processStatusReason") is None)
+
+
+def _resolve_agy_write_tab(session_id, bridge, *, starting=None):
     # Called under the write lock. A saved launch kind or mapping can outlive
     # the actual process, even when the PTY is still addressable.
+    # starting: the launch kinds, from a caller that checks the screen as well.
+    # mycmux names the CLI of a new seat about 13 seconds after the launch
+    # (2026-12-20), and until then nothing else says that it is agy.
     try:
         listing = bridge("panes", "--all")
     except BridgeError:
@@ -4071,15 +4288,15 @@ def _resolve_agy_write_tab(session_id, bridge):
         if tab.get("sessionId") != session_id or tab.get("lifecycle") == "declared":
             continue
         live = _status_value(tab.get("liveAgentKind"))
-        if live in {"agy", "antigravity"} and tab.get("processStatusReason") != "no_live_pty_session":
+        if tab.get("processStatusReason") != "no_live_pty_session" and (
+                live in {"agy", "antigravity"}
+                or starting is not None and not live and tab_agent(tab, starting) == "agy"):
             return tab
         if live in {"claude", "claude_code", "claude_codex"}:
             agent = "claude"
         elif live in {"codex", "openai_codex"}:
             agent = "codex"
-        elif live in {"none", "shell", "powershell", "terminal"} or (
-                not live and type(tab.get("processStatusAt")) is int
-                and tab.get("processStatusReason") is None):
+        elif _no_cli(tab):
             agent = "none"
         elif "liveAgentKind" not in tab:
             agent = tab_agent(tab)
@@ -4087,6 +4304,38 @@ def _resolve_agy_write_tab(session_id, bridge):
             agent = None
         raise AgyConversationChanged(None, agent=agent if agent in {"claude", "codex", "none"} else None)
     raise AgyConversationChanged(None)
+
+
+def _other_cli(tab, agent):
+    """Another CLI than `agent` is up in this tab."""
+    names = {"claude": {"claude", "claude_code", "claude_codex"}, "codex": {"codex", "openai_codex"},
+             "agy": {"agy", "antigravity"}}
+    live = _status_value(tab.get("liveAgentKind"))
+    return bool(live) and not _no_cli(tab) and live not in names.get(agent, {agent})
+
+
+def _kept_for(record):
+    """The kind of CLI a kept message was written to."""
+    return record.get("agent") or record.get("launchAgent") or (
+        "codex" if record.get("targetKind") == "term" else "claude")
+
+
+def _started_after(tab, record):
+    """The CLI in this tab started after the message was kept for it, so it is another one.
+
+    For records nothing else ties to a seat: no conversation id, no agy process.
+    """
+    started, kept = tab.get("processStatusAt"), _parse_timestamp(record.get("createdAt"))
+    grace = LAUNCH_START_SECONDS if record.get("launchAgent") or record.get("starting") else 5
+    return type(started) is int and kept is not None and started / 1000 > kept + grace
+
+
+def _never_started(tab, record):
+    """Nothing runs in the tab and the time of the launch is over. What starts there from now on is
+    another CLI (_started_after), so a message kept for this launch has nowhere to go."""
+    kept = _parse_timestamp(record.get("createdAt"))
+    return ((_no_cli(tab) or tab.get("processStatusReason") == "no_live_pty_session")
+            and kept is not None and time.time() > kept + LAUNCH_START_SECONDS)
 
 
 def _agy_record(conversation):
@@ -4125,8 +4374,9 @@ def _agy_tab_fields(observed):
             "uiState": {"working": "working", "idle": "idle", "attention": "waiting",
                         "blocked": "waiting"}.get(state),
             "screenObserved": visible, "agentStatusStale": not visible,
-            "canSend": state == "idle" and not observed.draft_present,
-            "canUpload": False, "canInterrupt": state == "working"}
+            # A seat on a turn keeps the message until the turn ends (ReservationService._hold_agy).
+            "canSend": state in {"idle", "working"} and not observed.draft_present,
+            "canUpload": state not in {"unobserved", "stopped"}, "canInterrupt": state == "working"}
 
 
 def _agy_status(observed, record=None):
@@ -4134,6 +4384,17 @@ def _agy_status(observed, record=None):
         return None
     latest = (record or {}).get("latest") or {}
     return {"model": observed.model, "effort": observed.effort, "contextTokens": None, "at": latest.get("ts")}
+
+
+def _agy_resumed(binding):
+    """The conversation is older than the agy it is open in. Not when there is none yet, or its record is not
+    written yet. None while the record is being written: that tells nothing, and the next look does. A record this
+    server cannot read is not one to write into unseen."""
+    try:
+        began = _parse_timestamp(agy_transcript.began(_agy_record(binding.conversation), work_dir=STATE_DIR))
+    except agy_transcript.RecordError as exc:
+        return {"agyConversationUnbound": False, "agyRecordMissing": False, "agyRecordBusy": None}.get(exc.reason, True)
+    return began is not None and began * 1000 < binding.process.started
 
 
 def _agy_summary(conversation):
@@ -4202,7 +4463,7 @@ def resolve_wait_source(
             return None
         if tab is not None and tab_agent(tab, launch_kinds_by_tab) == "agy":
             return {"agent": "agy", "tab": tab, "bridge": bridge, "launchKinds": launch_kinds_by_tab}
-        codex_id = tab.get("agentSessionId") if tab is not None else None
+        codex_id = _codex_named(tab, bridge).get("agentSessionId") if tab is not None else None
     path = find_codex_transcript(codex_id) if isinstance(codex_id, str) else None
     if path is None:
         return None
@@ -4252,7 +4513,7 @@ def codex_rollout_state(session_id: str) -> dict[str, Any] | None:
             if (state is None or state["identity"] != identity or info.st_size < state["size"]
                     or (info.st_size == state["size"] and info.st_mtime_ns != state["mtime"])):
                 state = dict(identity=identity, offset=0, size=0, mtime=0,
-                             started=None, completed=None, users=[], valid=True)
+                             started=None, startedAt=None, completed=None, users=[], valid=True)
             handle.seek(state["offset"])
             while handle.tell() < info.st_size:
                 offset = handle.tell()
@@ -4270,14 +4531,19 @@ def codex_rollout_state(session_id: str) -> dict[str, Any] | None:
                 payload = record.get("payload")
                 if record.get("type") == "event_msg" and isinstance(payload, dict):
                     event_type, turn_id = payload.get("type"), payload.get("turn_id")
-                    if event_type in {"task_started", "task_complete"} and isinstance(turn_id, str):
-                        state["started" if event_type == "task_started" else "completed"] = (turn_id, offset)
+                    if event_type == "task_started" and isinstance(turn_id, str):
+                        # A row that could not be read before this belongs to a turn that is over.
+                        state.update(started=(turn_id, offset), valid=True,
+                                     startedAt=_parse_timestamp(record.get("timestamp")))
+                    elif event_type in {"task_complete", "turn_aborted"} and isinstance(turn_id, str):
+                        state["completed"] = (turn_id, offset)  # one stopped with Esc is aborted, never complete
                 if (record.get("type") == "response_item" and isinstance(payload, dict)
                         and payload.get("role") == "user"):
                     event = _codex_conversation_event(record, text_limit=None)
                     if event is not None:
                         digest = hashlib.sha256(normalize_send_text(event["text"]).strip().encode("utf-8")).hexdigest()
-                        state["users"] = [*state["users"][-127:], (offset, digest)]
+                        state["users"] = [*state["users"][-127:],
+                                          (offset, digest, _parse_timestamp(record.get("timestamp")))]
             state.update(size=info.st_size, mtime=info.st_mtime_ns)
             _CODEX_TURN_INDEX[key] = state
             # Bound closed/inactive seats without losing the active file's offsets.
@@ -4288,7 +4554,7 @@ def codex_rollout_state(session_id: str) -> dict[str, Any] | None:
             started, completed = state["started"], state["completed"]
             idle = bool(state["valid"] and started and completed and started[0] == completed[0]
                         and completed[1] > started[1] and state["offset"] == info.st_size
-                        and not any(offset > completed[1] for offset, _ in state["users"]))
+                        and not any(offset > completed[1] for offset, *_ in state["users"]))
             return {**state, "users": list(state["users"]), "idle": idle, "path": key}
     except OSError:
         return None
@@ -4322,24 +4588,190 @@ def codex_composer_holds(payload: Any, session_id: str, text: str) -> bool:
     return False
 
 
-def codex_screen_blocks_send(payload: Any, session_id: str) -> bool:
-    """The screen can veto a send, but an unreadable screen cannot declare busy."""
-    if not isinstance(payload, dict) or payload.get("sessionId") != session_id:
-        return True
-    lines = payload.get("lines")
-    if not isinstance(lines, list) or not all(isinstance(line, str) for line in lines):
-        return True
-    tail = [line for line in lines if line.strip()]
-    for index in range(len(tail) - 1, -1, -1):
-        match = CODEX_PROMPT_LINE_RE.match(tail[index])
+def codex_has_ended(payload: Any, session_id: str) -> bool:
+    """The seat is back at its shell, where a message would run as a command.
+
+    Up to 40 seconds after Codex ends mycmux still calls the seat Codex and working, and a seat
+    launched from the phone stays Codex in the launch record (seen 2026-12-21). Codex draws its
+    status bar on the last rows, so a shell prompt there means that it is gone.
+    """
+    lines = payload.get("lines") if isinstance(payload, dict) and payload.get("sessionId") == session_id else None
+    rows = [line for line in lines if isinstance(line, str) and line.strip()] if isinstance(lines, list) else []
+    return bool(rows and SHELL_ROW_RE.match(rows[-1]))
+
+
+#: What Codex 0.177 prints as it ends, on a row of its own.
+CODEX_RESUME_ROW_RE = re.compile(r"^\s*codex resume ([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\s*$")
+
+
+def codex_left_conversation(payload: Any) -> str | None:
+    """The conversation an ended Codex named for going on with it. A killed one, or one without a message, names none."""
+    lines = payload.get("lines") if isinstance(payload, dict) else None
+    for line in reversed(lines if isinstance(lines, list) else []):
+        match = CODEX_RESUME_ROW_RE.match(line) if isinstance(line, str) else None
         if match:
-            if tail[index][match.end():].strip() not in {"", CODEX_EMPTY_PROMPT_TEXT}:
-                return True
-            # An empty first line can still belong to a multiline draft. Only
-            # known TUI footer rows may follow an empty composer prompt.
-            return any(not any(pattern.match(line) for pattern in CODEX_PROMPT_FOLLOWING_LINE_RES)
-                       for line in tail[index + 1:])
-    return False
+            return match[1]
+    return None
+
+
+def _named_codex(tab: dict[str, Any]) -> bool:
+    return _status_value(tab.get("liveAgentKind")) in {"codex", "openai_codex"}
+
+
+def _is_codex(program: str, arguments: list[str]) -> bool:
+    """As mycmux tells them: codex.exe, or codex.js run by node. A shell that was told to run codex is neither."""
+    return program == "codex" or (program in {"node", "bun"} and len(arguments) > 1
+                                  and ntpath.basename(arguments[1]).lower() == "codex.js")
+
+
+def _codex_runs(tab: dict[str, Any], snapshot: Any) -> bool | None:
+    """Whether Codex runs in this tab now. None when that cannot be told, or while one may be starting.
+
+    For some 40 seconds after Codex ended mycmux still calls the tab Codex, and takes 10 to notice a new one
+    (2026-12-21). Windows knows at once whether the process it names is still there.
+    """
+    process = _seat_process(tab, snapshot)
+    found = process_args.running(process.pid, process.started // 1000) if process is not None else None
+    if found is None:
+        return None
+    if _is_codex(*found):
+        return True
+    return False if _named_codex(tab) or time.time() > process.started / 1000 + LAUNCH_START_SECONDS else None
+
+
+#: (terminal session, start of its Codex, conversation) -> whether it was started to go on with that conversation.
+_CODEX_RESUMED: dict[tuple[str, int, str], bool] = {}
+
+
+def _codex_named(tab: dict[str, Any], bridge: Callable[..., Any]) -> dict[str, Any]:
+    """The tab, without a conversation that the Codex in it is not known to be in.
+
+    Until its first message mycmux gives a Codex started anew the name of the conversation before it in that tab
+    (2026-12-21). The phone went on showing that one, and what was sent to it went into the new one, with its
+    receipt looked for in the old record. A conversation that had a turn since this Codex started is its own.
+    Before that only `codex resume <id>` tells; one picked from the list of `codex resume` stays without a name.
+    _codexLeft is the name taken off.
+    """
+    name, started = tab.get("agentSessionId"), tab.get("processStatusAt")
+    if not isinstance(name, str) or type(started) is not int or not _named_codex(tab):
+        return tab
+    state = codex_rollout_state(name)
+    if state is None or state["startedAt"] is None or state["startedAt"] * 1000 >= started:
+        return tab
+    key = (tab["sessionId"], started, name)
+    resumed = _CODEX_RESUMED.get(key)
+    if resumed is None:
+        try:
+            process = _seat_process(tab, bridge("status", "--session", tab["sessionId"]))
+        except BridgeError:
+            return tab
+        found = process_args.running(process.pid, started // 1000) if process is not None else None
+        if found is None or not _is_codex(*found):
+            return tab  # it cannot be told, or Codex has ended there
+        if len(_CODEX_RESUMED) >= 256:
+            _CODEX_RESUMED.clear()
+        resumed = _CODEX_RESUMED[key] = name in found[1]
+    return tab if resumed else {**tab, "agentSessionId": None, "_codexLeft": name}
+
+
+def _codex_opened_older(tab: dict[str, Any], kept: dict[str, Any]) -> bool:
+    """A message was kept for the conversation to begin in this Codex, and one older than the Codex was opened in it
+    since: the tab bears a name _codex_named took off, other than any it bore as the message was kept. When mycmux
+    does not name the tab for such an opening, nothing here tells it."""
+    return not kept.get("agentSessionId") and tab.get("_codexLeft") not in (None, kept.get("codexLeft"))
+
+
+def _codex_turn_over(state: dict[str, Any], tab: dict[str, Any]) -> bool:
+    """No turn is running: the record says so, or the Codex that was on it is gone and another was started since.
+    One that is killed, or quits in the middle of a turn, writes no end of it."""
+    started = tab.get("processStatusAt")
+    return state["idle"] or bool(
+        state["valid"] and state["startedAt"] is not None and type(started) is int and _named_codex(tab)
+        and state["startedAt"] * 1000 < started)
+
+
+def _screen_cursor(session_id: str, bridge: Callable[..., Any]) -> tuple[int, int] | None:
+    """The column of the terminal's cursor, -1 while it is hidden, and how many rows are under it.
+    None when that cannot be told, as in a pane somebody scrolled up."""
+    try:
+        shot = bridge("screen", "--session", session_id)
+    except BridgeError:
+        return None
+    cursor = shot.get("cursor") if isinstance(shot, dict) and shot.get("sessionId") == session_id else None
+    if not isinstance(cursor, dict) or any(
+            type(number) is not int for number in (cursor.get("col"), cursor.get("row"), shot.get("rows"))):
+        return None
+    return cursor["col"] if cursor.get("visible") is not False else -1, shot["rows"] - 1 - cursor["row"]
+
+
+#: Codex 0.177 draws two rows under its input box, up to six in a narrow pane. More of them are another program's.
+CODEX_FOOTER_ROWS = 6
+#: Where the cursor stands in an empty input line of Codex or Claude Code: past the sign and a space.
+EMPTY_INPUT_COLUMN = 2
+#: The sign Codex, Claude Code and Antigravity draw before what is typed.
+INPUT_SIGN_RE = re.compile(r"^\s*[\u203a\u00bb\u276f>](?:\s+|$)")
+
+
+def _boxed_input(lines: list[str]) -> str | None:
+    """What the lowest input box holds, if that is one row between two rules: in all four CLIs the same."""
+    rows = [line for line in lines if line.strip()]
+    for index in range(len(rows) - 2, 0, -1):
+        sign = INPUT_SIGN_RE.match(rows[index])
+        if sign and TUI_SEPARATOR_LINE_RE.match(rows[index - 1]) and TUI_SEPARATOR_LINE_RE.match(rows[index + 1]):
+            return rows[index][sign.end():].strip()
+    return None
+
+
+def _codex_composer_closed(tail: list[str], index: int) -> bool:
+    """The prompt row sits between two rules as wide as the pane: the box holds one row.
+
+    Codex 0.177 prints hint rows under its status bar ("for agents", "7 warnings",
+    "M A X"), and their wording changes with every release. The few rows that follow a
+    closed box are footer, never the rest of a draft. A rule typed into a draft is
+    indented, so it cannot be as wide as the one above the box.
+    """
+    if not 0 < index < len(tail) - 1 or len(tail) - index - 2 > CODEX_FOOTER_ROWS:
+        return False
+    above, below = tail[index - 1].strip(), tail[index + 1].strip()
+    return (len(above) == len(below) and bool(TUI_SEPARATOR_LINE_RE.match(above))
+            and bool(TUI_SEPARATOR_LINE_RE.match(below)))
+
+
+def codex_input_closed(payload: Any, session_id: str, cursor: tuple[int, int] | None = None, *,
+                       runs: bool | None = None, fresh: bool = False) -> str | None:
+    """Why a message cannot go into Codex's input line now. None: the line is there, and empty.
+
+    The row alone does not tell. A Codex that was killed leaves it on the screen above the next prompt, and while
+    Codex walks through earlier messages (Esc twice) it stays in view but takes keys as commands. So it has to be
+    where the cursor is, as _screen_cursor has it. `runs` comes from _codex_runs. `fresh`: there is no record yet
+    to say that no turn is running.
+    """
+    lines = payload.get("lines") if isinstance(payload, dict) and payload.get("sessionId") == session_id else None
+    if not isinstance(lines, list) or not all(isinstance(line, str) for line in lines):
+        return "statusUnreadable"
+    if runs is False or (runs is None and codex_has_ended(payload, session_id)):
+        return "seatNotRunning"
+    rows = [row for row in (_BRAILLE_RE.sub("", line) for line in lines) if row.strip()]
+    at = next((n for n in range(len(rows) - 1, -1, -1) if CODEX_PROMPT_LINE_RE.match(rows[n])), None)
+    if at is None:
+        # Of a pane out of sight nothing but animation may be left (2026-09-13). Its cursor is still right, and
+        # Codex shows one nowhere but in its input line, with the rule and two rows under it.
+        if fresh:
+            return "seatStarting"
+        there = runs and cursor is not None and cursor[0] == EMPTY_INPUT_COLUMN and cursor[1] > 2
+        return None if there else "statusUnreadable"
+    typed, below = rows[at][CODEX_PROMPT_LINE_RE.match(rows[at]).end():].strip(), rows[at + 1:]
+    if typed not in {"", CODEX_EMPTY_PROMPT_TEXT}:
+        return "seatBusy"
+    if not runs if cursor is None else cursor[0] != EMPTY_INPUT_COLUMN or cursor[1] < len(below):
+        return "statusUnreadable"
+    if not _codex_composer_closed(rows, at) and not all(
+            any(pattern.match(row) for pattern in CODEX_PROMPT_FOLLOWING_LINE_RES) for row in below):
+        if not typed:
+            return "seatBusy"  # an empty first row can belong to a longer draft
+        if cursor is None:
+            return "statusUnreadable"
+    return "seatStarting" if fresh and not codex_screen_is_ready(lines) else None
 
 
 def empty_transcript_wait() -> dict[str, Any]:
@@ -6325,8 +6757,7 @@ def _research_seat_html_problem(original: bytes) -> str | None:
     """Return why the seat's report.html cannot be sent as is, or None.
 
     The hub and the phone open the page alone, so a figure, style sheet or
-    script behind a relative, file or web address would be missing there
-    (memory reference_pocket_html_relative_media_261017).
+    script behind a relative, file or web address would be missing there.
     """
     if not original.strip():
         return "empty"
@@ -8829,7 +9260,9 @@ class LaunchService:
         for row in reversed(records):
             if row.get("tabId") == tab_id:
                 kind = row.get("kind")
-                return kind if row.get("sessionId") == session_id and kind in {"claude", "codex"} else None
+                # tab_agent calls a claude-codex seat claude, and so does the worker.
+                agent = "claude" if kind == "claude-codex" else kind
+                return agent if row.get("sessionId") == session_id and agent in TALK_AGENTS else None
         return None
 
     def launch(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -8970,6 +9403,7 @@ def get_launch_status(
     workspace_id: Any,
     tab_id: Any,
     bridge: Callable[..., Any] = cached_bridge,
+    launch_kinds: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     _find_workspace(workspace_id, bridge)
     if not _bridge_identifier(tab_id):
@@ -8985,10 +9419,15 @@ def get_launch_status(
     if tab is None:
         return {"exists": False, "claudeSessionId": None, "status": None}
     claude_session_id = _claude_session_id(tab)
+    status = _tab_status(tab)
+    if tab_agent(tab, launch_kinds) == "agy":
+        # mycmux calls a new agy seat idle about seven seconds before it draws its
+        # input line (2026-12-20). The phone keeps the first messages until then.
+        status = _agy_tab_fields(_agy_screen_view(tab, bridge))["status"]
     return {
         "exists": True,
         "claudeSessionId": claude_session_id,
-        "status": _tab_status(tab),
+        "status": status,
     }
 
 
@@ -9172,13 +9611,15 @@ def _display_session_status(tab: dict[str, Any], agent: str) -> dict[str, Any] |
         return None
     try:
         size, modified = _growth_stamp(path, agent)
-        return dict(_cached_display_session_status(os.fspath(path), size, modified, agent))
+        return dict(_cached_display_session_status(os.fspath(path), size, modified, agent,
+                                                   _run_started(tab, tab_app_kind(tab))))
     except OSError:
         return None
 
 
 @lru_cache(maxsize=256)
-def _cached_display_session_status(path: str, size: int, modified: int, agent: str) -> dict[str, Any]:
+def _cached_display_session_status(path: str, size: int, modified: int, agent: str,
+                                   since: float | None = None) -> dict[str, Any]:
     status = {"model": None, "effort": None, "contextTokens": None, "at": None}
     parser = _codex_session_status_from_record if agent == "codex" else _session_status_from_record
     for line in reversed(read_tail_lines(Path(path), max_bytes=256 * 1024)):
@@ -9187,6 +9628,10 @@ def _cached_display_session_status(path: str, size: int, modified: int, agent: s
         except (ValueError, TypeError):
             continue
         if observed is None:
+            continue
+        if _earlier_run(status, observed, since):
+            if status["contextTokens"] is not None:
+                break
             continue
         if status["model"] and observed["model"] and status["model"] != observed["model"]:
             break
@@ -9510,7 +9955,7 @@ def resolve_terminal_tab(
         raise BridgeError("sessionNotAllowed")
     for tab in _all_tabs(bridge("panes", "--all")):
         if _is_readable_terminal_tab(tab) and terminal_session_id == tab.get("sessionId"):
-            return tab
+            return _codex_named(tab, bridge)
     raise BridgeError("sessionNotAllowed")
 
 
@@ -10161,9 +10606,9 @@ def _unknown_dialog(screen: dict[str, Any], agent: str) -> dict[str, Any] | None
             if numbered_prompt is not None and int(numbered_prompt[1]) != 1:
                 continue
             following = tail[index + 1:]
-            if not numbered_prompt and all(
+            if not numbered_prompt and (_codex_composer_closed(tail, index) or all(
                     any(pattern.match(line) for pattern in CODEX_PROMPT_FOLLOWING_LINE_RES)
-                    for line in following):
+                    for line in following)):
                 return None
             if following and CODEX_STATUS_BAR_LINE_RE.match(tail[-1]):
                 between = following[:-1]
@@ -10287,8 +10732,11 @@ def _agy_selection(tab, bridge, screen, snapshot=None):
 
 
 def _agy_bound_selection(tab, screen, binding):
-    if not binding.conversation or not binding.process:
+    if not binding.process:
         return None
+    if not binding.conversation:
+        return agy_screen.trust_question(screen["lines"], terminal_session_id=tab["sessionId"],
+                                         agent_process=binding.process.token)
     record = _agy_summary(binding.conversation)
     return agy_screen.selection(screen["lines"], binding.conversation, record.get("pending"),
                                 terminal_session_id=tab["sessionId"], agent_process=binding.process.token)
@@ -10354,6 +10802,16 @@ def _selection_expectations(tab, bridge):
     return snapshot, expectations
 
 
+def _refused_unwritten(reply: dict[str, Any]) -> bool:
+    """mycmux turned a write away before its first byte, so a fresh reading may write again.
+
+    Its `reason` is worded by whichever check refused ("input_revision", "stale_expectations",
+    "PTY_INPUT_REVISION_CONFLICT:12", "pending_prompt"; mycmux 0.91). These fields are not.
+    """
+    written = ("ok", "confirmed", "textWritten", "enterWritten", "writeMayHaveOccurred")
+    return reply.get("sent") is False and not any(reply.get(field) is True for field in written)
+
+
 def _guarded_bridge_reply(bridge, session_id, *args):
     command = ("send", "--session", session_id, *args)
     source = _socket_source(bridge)
@@ -10384,6 +10842,9 @@ def _agy_operation(tab, bridge, payload):
         AgyBinding(None, None).check(payload)
     snapshot, expectations = _selection_expectations(tab, bridge)
     binding = _agy_binding(tab, bridge, snapshot=snapshot)
+    if payload.get("expectedAgentProcess", "") is None and binding.process and not binding.conversation:
+        # Answered before the phone could read which process draws the new seat. The fingerprint names it.
+        payload = {**payload, "expectedAgentProcess": binding.process.token}
     binding.check(payload)
     if len(expectations) != 8:
         raise SelectionError("termNotReady")
@@ -10404,7 +10865,7 @@ def _agy_write_receipt(reply, session_id, byte_count, *, batch=False):
 
 def _agy_write_advance(tab, binding, expected, snapshot):
     sid = tab["sessionId"]
-    if binding.process is None or agy_binding.process_for(snapshot, sid) != binding.process:
+    if binding.process is None or _seat_process(tab, snapshot) != binding.process:
         return None
     entry = snapshot["sessions"][0]
     revision = entry.get("input_revision")
@@ -10475,6 +10936,8 @@ def _answer_agy(tab, bridge, payload, *, key=None):
         deadline = time.monotonic() + ASK_RECHECK_SECONDS
         while time.monotonic() < deadline:
             observed = read_claude_input_screen(tab, bridge)
+            if selected.get("startup") and agy_screen.trust_question(observed["lines"]) is None:
+                return  # It draws the input line next, or has ended: the question is gone either way.
             current = _agy_after_write(tab, bridge, binding, expectations, writes=1)
             if (current is None or current.conversation != binding.conversation
                     or (binding.log and (not current.log or not current.log.same_stream(binding.log)))):
@@ -10510,12 +10973,15 @@ def _read_selection_after(tab, bridge, before_screen, before_picker, *, require_
 
 
 _CLAUDE_EDITOR_SETTINGS = Path.home() / ".claude" / "settings.json"
+#: claude-codex runs the same CLI on a config folder of its own, with its own editor mode.
+_CLAUDE_CODEX_SETTINGS = Path.home() / ".claude-codex" / "config" / "settings.json"
 _CLAUDE_EDITOR_CACHE: dict[str, Any] = {}
 _CLAUDE_EDITOR_LOCK = threading.Lock()
 
 
-def _claude_editor_is_vim():
-    path = _CLAUDE_EDITOR_SETTINGS
+def _claude_editor_is_vim(tab: dict[str, Any] | None = None):
+    path = (_CLAUDE_CODEX_SETTINGS if tab is not None and tab_app_kind(tab) == "claude-codex"
+            else _CLAUDE_EDITOR_SETTINGS)
     try:
         stamp = (os.fspath(path), path.stat().st_mtime_ns)
     except OSError:
@@ -10546,7 +11012,7 @@ def _composer_is_insert(screen):
 
 def _ensure_composer_insert(tab, bridge, screen, expectations):
     before = picker_screen.composer_text(screen["lines"])
-    if not _claude_editor_is_vim() or before is None or _composer_is_insert(screen):
+    if not _claude_editor_is_vim(tab) or before is None or _composer_is_insert(screen):
         return screen, expectations
     try:
         _, expectations = _selection_expectations(tab, bridge)
@@ -10703,16 +11169,19 @@ def read_tab_terminal_payload(
 
 
 def codex_screen_is_ready(lines: Any) -> bool:
-    """A Codex screen at its prompt with no turn running (Codex 0.154-0.172)."""
+    """A Codex screen at its prompt with no turn running (Codex 0.154-0.177)."""
     if not isinstance(lines, list) or not all(isinstance(line, str) for line in lines):
         return False
     tail = [line for line in lines[-12:] if line.strip()]
     if any(CODEX_SPINNER_LINE_RE.match(line) or "esc to interrupt" in line for line in tail):
         return False
-    status = [line.rstrip() for line in tail if CODEX_STATUS_BAR_LINE_RE.match(line)]
-    # A narrow pane cuts the bar ("... GPT-6.2-S\u2026"); then the prompt decides.
-    if status and not status[-1].endswith("\u2026"):
-        return status[-1].endswith("Ready")
+    bar = max((n for n, line in enumerate(tail) if CODEX_STATUS_BAR_LINE_RE.match(line)), default=None)
+    if bar is not None:
+        # A long folder name pushes the last word to a row of its own.
+        said = next((line.split()[-1] for line in tail[bar:] if line.split()[-1] in CODEX_STATUS_STATES), None)
+        # A narrow pane cuts the bar ("... GPT-6.2-S\u2026"); then the prompt decides.
+        if said is not None or not tail[bar].rstrip().endswith("\u2026"):
+            return said == "Ready"
     return any(CODEX_PROMPT_LINE_RE.match(line) and CODEX_EMPTY_PROMPT_TEXT in line for line in tail)
 
 
@@ -10833,12 +11302,14 @@ def seat_state(
     if all(
         isinstance(value, int) and not isinstance(value, bool) and value >= 0
         for value in (epoch, revision, input_revision)
-    ) and isinstance(attention_id, str):
+    ):
+        # A seat that never asked anything has no attention to name, which mycmux takes as "null". Without these
+        # a key pressed on the PC after this reading went out together with the message (2026-12-21).
         expectation_args = [
             "--expect-epoch",
             str(epoch),
             "--expect-attention-id",
-            attention_id,
+            attention_id if isinstance(attention_id, str) else "null",
             "--expect-revision",
             str(revision),
             "--expect-input-revision",
@@ -11066,13 +11537,16 @@ def reservation_delivery_gate(
     if line is None:
         reason = "seatNotRunning" if shell_prompt_visible(screen) else "statusUnreadable"
         return False, expectations, screen, reason, False
-    composer = line[CLAUDE_PROMPT_LINE_RE.match(line).end():]
-    # mycmux counts every write into the terminal, keystrokes included, so a seat
-    # nobody has typed into is at 0. Only then can `Try "..."` be Claude's example
-    # and not a draft someone typed; at any other count the reservation waits.
-    untouched = entry.get("input_revision") == 0
-    if composer.strip() and not (untouched and claude_fresh_suggestion(screen["lines"], composer)):
+    if claude_composer_holds_draft(screen):
         return False, expectations, screen, "seatBusy", False
+    # `Try "..."` in a new seat is Claude's example, unless somebody typed those words: the cursor stands before an
+    # example and after a draft. mycmux counts every write into the terminal, so a seat nobody has written to is at 0,
+    # but an answer to the trust question counts too, and so does what the terminal itself replies once it is shown.
+    if line[CLAUDE_PROMPT_LINE_RE.match(line).end():].strip() and entry.get("input_revision") != 0 and (
+            claude_fresh_suggestion(screen["lines"], line[CLAUDE_PROMPT_LINE_RE.match(line).end():])):
+        cursor = _screen_cursor(tab["sessionId"], bridge)
+        if cursor is None or cursor[0] != EMPTY_INPUT_COLUMN:
+            return False, expectations, screen, "seatBusy", False
     return True, expectations, screen, None, False
 
 
@@ -11113,12 +11587,10 @@ CLAUDE_QUEUED_HINT_LINES = frozenset({
 def claude_composer_holds_draft(screen: dict[str, Any]) -> bool:
     """Whether the PC input line holds someone's unsent text.
 
-    Read as reservation_delivery_gate reads seatBusy, with two differences the
-    phone applied before this check moved here (2026-12-14): Claude's queued
-    message hint is an empty line (a seat on a turn shows it after the first
-    phone message, and the next one must still queue behind it), and the start-up
-    example counts as empty on a fresh screen even after the PC typed and cleared.
-    An input line that cannot be identified is left to the caller (statusUnreadable).
+    Claude's queued message hint is an empty line (a seat on a turn shows it after
+    the first phone message, and the next one must still queue behind it), and so is
+    the start-up example on a fresh screen. An input line that cannot be identified
+    is left to the caller (statusUnreadable).
     """
     line = _claude_input_line(screen)
     if line is None:
@@ -11350,6 +11822,17 @@ def _log_claude_default_guard(entry: dict[str, Any]) -> None:
         return
 
 
+def _keep_pc_default(text: str, path: Path | None = None) -> claude_default_guard.Token | None:
+    """A /model or /effort with a value changes this seat only, not the PC's default for new
+    seats (owner, 2026-12-12). `path` is the settings file of a CLI other than Claude Code.
+    The answer is for claude_default_guard.end, once it is known what became of the command."""
+    try:
+        return claude_default_guard.arm(text, log=_log_claude_default_guard, path=path)
+    except Exception as exc:  # noqa: BLE001 - the guard must never stop a send
+        _log_server_error(f"claude_default_guard {type(exc).__name__}")
+        return None
+
+
 def deliver_to_tab(
     tab: dict[str, Any],
     text: str,
@@ -11361,7 +11844,7 @@ def deliver_to_tab(
     answer_attention: bool = False,
     guard_default: bool = False,
 ) -> tuple[bool, str | None, Any]:
-    terminal_session_id = tab["sessionId"]
+    terminal_session_id, watch = tab["sessionId"], None
     try:
         if expectation_args is None:
             is_idle, expectation_args = delivery_state(tab, bridge)
@@ -11385,12 +11868,7 @@ def deliver_to_tab(
             command = ("send", "--session", terminal_session_id, f"--text={body}",
                        *submit_args, *expectation_args)
             if guard_default:
-                # A /model or /effort with a value changes this Claude seat only,
-                # not the PC's default for new seats (owner, 2026-12-12).
-                try:
-                    claude_default_guard.arm(text, log=_log_claude_default_guard)
-                except Exception as exc:  # noqa: BLE001 - the guard must never stop a send
-                    _log_server_error(f"claude_default_guard {type(exc).__name__}")
+                watch = _keep_pc_default(text, _CLAUDE_CODEX_SETTINGS if tab_app_kind(tab) == "claude-codex" else None)
         exit_code, confirmation = _delivery_command(bridge, *command)
     except BridgeError as exc:
         _log_server_error(f"bridge_delivery {exc.detail}")
@@ -11403,15 +11881,14 @@ def deliver_to_tab(
     # An already written Enter permits only screen rechecks, never another send.
     enter_written = (confirmation.get("enterWritten") is True
                      and confirmation.get("confirmed") is not True)
-    if (not answer_attention
-            and confirmation.get("sent") is False and confirmation.get("reason") in GUARD_STALE_REASONS
-            and confirmation.get("textWritten") is not True and confirmation.get("enterWritten") is not True):
+    if not answer_attention and _refused_unwritten(confirmation):
         # Never on the answer path: _prepare_attention_enter already wrote the body,
         # and only the bare Enter was refused (review 2026-12-12 #1).
         # mycmux refused before writing anything: the seat moved on between our
         # read and the write. Nothing reached the input line, so a fresh read may
         # send again (2026-12-12: a seat on a turn or just started refused often).
         _log_server_error(f"bridge_delivery stale reason={confirmation.get('reason')}")
+        claude_default_guard.end(watch)
         return False, GUARD_STALE_DELIVERY, None
     if not (confirmed or enter_written):
         return False, "enter delivery was not confirmed", None
@@ -11558,7 +12035,7 @@ def _composer_holds_send(draft: str | None, text: str) -> bool:
 
 
 def _public_reservation(record: dict[str, Any]) -> dict[str, Any]:
-    return {key: value for key, value in record.items() if key != "confirm"}
+    return {key: value for key, value in record.items() if key not in {"confirm", "codexLeft"}}
 
 
 class ReservationService:
@@ -11591,6 +12068,10 @@ class ReservationService:
         self._terminal_send_times: dict[str, float] = {}
         self._stop = threading.Event()
         self._inflight: set[str] = set()
+        #: Antigravity seat -> (process, the conversation a message from here opened in it).
+        self._agy_opened: dict[str, tuple[str, str]] = {}
+        #: The kinds of the seats the phone launched, until mycmux names their CLI (PocketHTTPServer).
+        self.launch_kinds: Callable[[], dict[str, str]] = dict
         try:
             self._records = self._load()
             self._recover_loaded()
@@ -11649,6 +12130,22 @@ class ReservationService:
             except OSError:
                 pass
 
+    def _claim_locked(self, record: dict[str, Any]) -> None:
+        """Mark a kept message as being written, on disk first: a restart must not send it again."""
+        record.update(status="delivering", claimId=uuid.uuid4().hex, updatedAt=_utc_now())
+        self._inflight.add(record["id"])
+        try:
+            self._write_locked()
+        except BaseException:
+            self._unclaim_locked(record)
+            raise
+
+    def _unclaim_locked(self, record: dict[str, Any]) -> None:
+        """Nothing of it was written to the seat: it waits for the next pass."""
+        self._inflight.discard(record["id"])
+        record.update(status="pending", updatedAt=_utc_now())
+        record.pop("claimId", None)
+
     def cleanup(self) -> None:
         cutoff = time.time() - RESERVATION_TTL_SECONDS
         pending_cutoff = time.time() - RESERVATION_PENDING_TTL_SECONDS
@@ -11698,7 +12195,8 @@ class ReservationService:
 
     def reserve(self, session_id: str, text: str, *, terminal_tab: dict[str, Any] | None = None,
                 reserve_reason: str | None = None, launch_agent: str | None = None,
-                client_id: str | None = None) -> dict[str, Any]:
+                client_id: str | None = None, agy: dict[str, Any] | None = None,
+                starting: bool = False) -> dict[str, Any]:
         now = _utc_now()
         record = {
             "id": client_id or uuid.uuid4().hex,
@@ -11713,8 +12211,14 @@ class ReservationService:
         if terminal_tab is not None:
             record.update(targetKind="term", tabId=terminal_tab.get("id"),
                           agentSessionId=terminal_tab.get("agentSessionId"))
+            if terminal_tab.get("_codexLeft"):
+                record["codexLeft"] = terminal_tab["_codexLeft"]  # see _codex_opened_older
         if launch_agent is not None:
             record["launchAgent"] = launch_agent
+        if starting:
+            record["starting"] = True
+        if agy is not None:
+            record.update(agent="agy", **agy)
         with self._lock:
             if client_id is not None:
                 previous = next((row for row in self._records if row.get("id") == client_id), None)
@@ -11919,6 +12423,36 @@ class ReservationService:
                     return True
         return False
 
+    def _kept(self, sessions: set[str], agent: str, conversation: str | None = None, *,
+              before: str | None = None) -> dict[str, Any] | None:
+        """The oldest message still on its way to this seat: a later one goes in behind it.
+
+        `before`: the id of a record, to look at the older ones only. A message kept for another
+        conversation of the tab, or for another CLI, never goes in and holds nothing up.
+        """
+        with self._lock:
+            for row in self._records:
+                if before is not None and row.get("id") == before:
+                    break
+                if (row.get("status") in {"pending", "delivering"} and row.get("sessionId") in sessions
+                        and _kept_for(row) == agent and row.get("agentSessionId") in {None, conversation}):
+                    return dict(row)
+        return None
+
+    def _behind_kept(self, tab: dict[str, Any], session_id: str) -> bool:
+        """Whether a message to this Claude seat, ready as it is, goes in behind one kept for it.
+
+        Not behind one the worker cannot deliver either: its gate also refuses a screen that only reads
+        like a question, and everything written later would wait for that to scroll away.
+        """
+        kept = self._kept({session_id, tab["sessionId"]}, "claude")
+        if kept is None:
+            return False
+        try:
+            return kept["status"] == "delivering" or reservation_delivery_gate(tab, self.bridge)[0]
+        except BridgeError:
+            return False
+
     def has_confirming(self) -> bool:
         with self._lock:
             return any(row.get("status") == "delivering" and isinstance(row.get("confirm"), dict)
@@ -12012,6 +12546,10 @@ class ReservationService:
                 record = self.reserve(session_id, text, reserve_reason=reserve_reason)
                 return {"result": "reserved", "id": record["id"], "seat": "busy",
                         "reason": reserve_reason}
+            if self._behind_kept(tab, session_id):
+                record = self.reserve(session_id, text, reserve_reason="awaitingPrevious")
+                return {"result": "reserved", "id": record["id"], "seat": "busy",
+                        "reason": "awaitingPrevious"}
             mark = claude_transcript_mark(session_id)
             since = self.confirm_clock()
             delivered, reason, _screen = deliver_to_tab(
@@ -12055,8 +12593,8 @@ class ReservationService:
         retry_refusal = web_build == AGY_LEGACY_WEB_RETRY_BUILD
         with self._session_lock(terminal_session_id):
             if _has_agy_expectation(payload or {}):
-                return self._submit_agy(terminal_session_id, text, payload, operation_key,
-                                        retry_refusal=retry_refusal)
+                return self._send_agy(terminal_session_id, text, payload, operation_key,
+                                      retry_refusal=retry_refusal, launch_kinds=launch_kinds_by_tab)
             try:
                 tab = resolve_terminal_tab(terminal_session_id, self.bridge)
             except BridgeError as exc:
@@ -12067,37 +12605,51 @@ class ReservationService:
             if agent not in TERMINAL_TALK_AGENTS:
                 raise ReservationError(403, "sendUnavailableShell")
             if agent == "agy":
-                return self._submit_agy(terminal_session_id, text, payload or {}, operation_key, tab=tab,
-                                        retry_refusal=retry_refusal)
-            self._rate_limit_terminal_send(terminal_session_id)
-            try:
-                current_tab, ready = self._terminal_ready(tab, launch_kinds_by_tab)
-            except BridgeError as exc:
-                if exc.code == "sessionNotAllowed":
-                    raise ReservationError(403, "sendUnavailableShell") from exc
-                if exc.code == "codexRolloutUnavailable":
-                    raise ReservationError(403, exc.code) from exc
-                return {"result": "failed", "reason": "bridgeUnavailable"}
-            screen = current_tab.get("_codexScreen")
-            if (isinstance(screen, dict) and screen.get("sessionId") == current_tab["sessionId"]
-                    and isinstance(screen.get("lines"), list)
-                    and all(isinstance(line, str) for line in screen["lines"])):
+                return self._send_agy(terminal_session_id, text, payload or {}, operation_key, tab=tab,
+                                      retry_refusal=retry_refusal)
+            for left in reversed(range(SEND_STALE_RETRIES + 1)):
                 try:
+                    current_tab, ready = self._terminal_ready(tab, launch_kinds_by_tab)
+                except BridgeError as exc:
+                    if exc.code == "sessionNotAllowed":
+                        raise ReservationError(403, "sendUnavailableShell") from exc
+                    if exc.code == "codexRolloutUnavailable":
+                        raise ReservationError(403, exc.code) from exc
+                    return {"result": "failed", "reason": "bridgeUnavailable"}
+                screen = current_tab.get("_codexScreen")
+                if (isinstance(screen, dict) and screen.get("sessionId") == current_tab["sessionId"]
+                        and isinstance(screen.get("lines"), list)
+                        and all(isinstance(line, str) for line in screen["lines"])):
                     _guard_selection(current_tab, self.bridge, screen, agent="codex")
-                except SelectionError:
-                    with self._lock:
-                        self._terminal_send_times.pop(terminal_session_id, None)
-                    raise
-            if not ready:
-                record = self.reserve(terminal_session_id, text, terminal_tab=current_tab)
-                return {"result": "reserved", "id": record["id"], "seat": "busy"}
-            delivered, reason, _screen = self._deliver_terminal(current_tab, text)
-            if delivered:
-                result = {"result": "delivered"}
-                if _screen is not None and _unknown_dialog(_screen, "codex") is not None:
-                    result["opened"] = "dialog"
-                return result
-            return {"result": "failed", "reason": reason or "delivery failed"}
+                wait = current_tab.get("_codexWait")
+                if ready and self._kept({terminal_session_id}, "codex", current_tab.get("agentSessionId")):
+                    ready, wait = False, "awaitingPrevious"
+                if not ready:
+                    break
+                self._rate_limit_terminal_send(terminal_session_id)
+                delivered, reason, _screen = self._deliver_terminal(current_tab, text)
+                if delivered:
+                    result = {"result": "delivered"}
+                    if _screen is not None and _unknown_dialog(_screen, "codex") is not None:
+                        result["opened"] = "dialog"
+                    return result
+                if reason != GUARD_STALE_DELIVERY:
+                    return {"result": "failed", "reason": reason or "delivery failed"}
+                # Turned away before its first byte: somebody wrote to the seat since it was read.
+                with self._lock:
+                    self._terminal_send_times.pop(terminal_session_id, None)
+                if left:
+                    self.receipt_sleeper(SEND_STALE_RETRY_PAUSE_SECONDS)
+            why = {"reason": wait} if wait not in {None, "seatWorking"} else {}
+            if current_tab.get("_codexEnded"):
+                # Kept for the conversation that ended here: the next Codex in this tab may be about anything.
+                conversation = tab.get("agentSessionId") or codex_left_conversation(current_tab.get("_codexScreen"))
+                if conversation is None:
+                    raise ReservationError(403, "sendUnavailableShell")
+                current_tab = {**current_tab, "agentSessionId": conversation}
+            record = self.reserve(terminal_session_id, text, terminal_tab=current_tab, reserve_reason=why.get("reason"),
+                                  starting=not current_tab.get("agentSessionId") and not _named_codex(current_tab))
+            return {"result": "reserved", "id": record["id"], "seat": "busy", **why}
 
     def _rate_limit_terminal_send(self, session_id):
         now = time.monotonic()
@@ -12111,14 +12663,31 @@ class ReservationService:
             }
             self._terminal_send_times[session_id] = now
 
-    def _submit_agy(self, session_id, text, payload, operation_key, *, tab=None, retry_refusal=False):
+    def _send_agy(self, *seat, **options):
+        """Send a message from the phone, reading the seat again while nothing could be written to it."""
+        for left in reversed(range(AGY_SEND_TRIES)):
+            result = self._submit_agy(*seat, **options, last=not left)
+            if result is not None:
+                return result
+            self.receipt_sleeper(AGY_SEND_PAUSE_SECONDS)
+
+    def _submit_agy(self, session_id, text, payload, operation_key, *, tab=None, retry_refusal=False,
+                    launch_kinds=None, claim=None, last=True):
+        """Send to agy. claim is given for a kept message: it marks the record just before the write.
+
+        None: nothing was written, and a fresh reading may. The last try keeps the message instead.
+        """
         with _ask_session_lock(session_id):
             if tab is None:
-                tab = _resolve_agy_write_tab(session_id, self.bridge)
+                tab = _resolve_agy_write_tab(
+                    session_id, self.bridge, starting=None if payload.get("expectedAgentProcess") else launch_kinds)
             if operation_key and not re.fullmatch("[A-Za-z0-9._-]{1,128}", operation_key):
                 raise ReservationError(400, "agyOperationInvalid")
-            if send_image_bytes(text)[0]:
-                raise ReservationError(400, "unsupportedType")
+            guarded = claim is None and "expectedAgentSessionId" in payload and "expectedAgentProcess" in payload
+            if claim is None and (operation_key or guarded):
+                held = self._held_agy(session_id, text, operation_key)
+                if held is not None:
+                    return held
             try:
                 if tab.get("processStatusReason") == "no_live_pty_session":
                     AgyBinding(None, None).check(payload)
@@ -12128,9 +12697,24 @@ class ReservationService:
                 binding = _agy_binding(tab, self.bridge, snapshot=snapshot)
                 if not binding.process or binding.conflict:
                     binding.check(payload)
+                    if claim is None and not binding.process and _agy_screen_view(tab, self.bridge).state == "idle":
+                        # agy draws its input line about six seconds before mycmux names the process.
+                        return self._hold_agy(tab, text, binding, operation_key, "seatStarting")
                     raise SelectionError("termNotReady")
+                # Written before the phone could read which process draws the new seat, or the id its own
+                # first message gave the conversation.
+                opened = self._agy_opened.get(session_id) == (binding.process.token, binding.conversation)
+                if payload.get("expectedAgentProcess", "") is None and (opened or not binding.conversation):
+                    payload = {**payload, "expectedAgentProcess": binding.process.token}
+                if payload.get("expectedAgentSessionId", "") is None and opened:
+                    payload = {**payload, "expectedAgentSessionId": binding.conversation}
+                if claim is not None and "expectedAgentSessionId" not in payload:
+                    resumed = _agy_resumed(binding)
+                    if resumed is None:
+                        raise SelectionError("termNotReady")  # its record is being written: the next pass looks again
+                    if resumed:
+                        raise AgyConversationChanged(binding)  # kept for the conversation that was to begin here
                 digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
-                guarded = "expectedAgentSessionId" in payload and "expectedAgentProcess" in payload
                 # New clients key each user action. Older guarded callers
                 # coalesce the same target and text during a shorter window.
                 operation = ("tap", operation_key) if operation_key else ("text", digest)
@@ -12145,6 +12729,8 @@ class ReservationService:
                     if prior is not None:
                         return prior
                 binding.check(payload)
+                if claim is None and self._kept({session_id}, "agy", binding.conversation):
+                    return self._hold_agy(tab, text, binding, operation_key, "awaitingPrevious")
                 if len(expectations) != 8:
                     raise SelectionError("termNotReady")
 
@@ -12153,14 +12739,19 @@ class ReservationService:
                 scope = f"{guard['--expect-epoch']}:{binding.process.token}"
                 pastes = self._agy_paste_count(session_id, scope, input_revision)
                 logged = binding.log.input_count if binding.log else 0
-                if input_revision > logged + pastes:
+                quiet = bool(binding.log) and _agy_is_quiet(
+                    session_id, binding.process, binding.log, input_revision)
+                unsettled = input_revision > logged + pastes and not quiet
+                if unsettled:
+                    if claim is not None:
+                        raise SelectionError("termNotReady")  # the next pass finds the two counts settled
                     # Native revisions count queued keys before either pane
                     # reader reflects them. Allow the observed draw time only
                     # when an input is still unaccounted for.
                     remaining = AGY_INPUT_SETTLE_SECONDS - (time.monotonic() - observed_at)
                     if remaining > 0:
                         self.receipt_sleeper(remaining)
-                expires = now + (600 if operation_key else 25)
+                expires = now + (600 if operation_key else AGY_REPEAT_SECONDS)
                 for check in range(2):
                     screen = read_claude_input_screen(tab, self.bridge)
                     observed = _agy_screen_view(tab, self.bridge, screen=screen, check_draft=True)
@@ -12172,8 +12763,15 @@ class ReservationService:
                         if replay is not None:
                             self._agy_send_state(replay, now, save=(digest, expires, False), reason="textRemains")
                         return {"result": "failed", "reason": "textRemains"}
+                    if observed.state == "working" and claim is None:
+                        return self._hold_agy(tab, text, binding, operation_key, "seatWorking")
                     if observed.state != "idle":
-                        raise SelectionError("termNotReady")
+                        raise SelectionError("selectionOpen" if observed.state == "blocked" and claim is not None
+                                             else "termNotReady")
+                    if unsettled and binding.log:
+                        # An earlier input is still on its way into agy's log, and the receipt of
+                        # this message could not be told from its own.
+                        return self._hold_agy(tab, text, binding, operation_key, "seatWorking") if last else None
                     final_snapshot, final_guard = _selection_expectations(tab, self.bridge)
                     before = _agy_binding(tab, self.bridge, snapshot=final_snapshot)
                     if before.fields() != binding.fields():
@@ -12198,6 +12796,9 @@ class ReservationService:
             paste = f"\x1b[200~{text}\x1b[201~"
             if replay is not None:
                 self._agy_send_state(replay, now, save=(digest, expires, False))
+            if claim is not None and not claim():
+                return {"result": "failed", "reason": "canceled"}
+            watch = _keep_pc_default(text, AGY_SETTINGS)
             # The native guard still checks all four expectations after
             # the reservation, at the point of the actual write.
             try:
@@ -12205,6 +12806,15 @@ class ReservationService:
                                               "--key", "enter", *expectations)
             except BridgeError:
                 return result
+            if _refused_unwritten(reply):
+                claude_default_guard.end(watch)
+                with self._lock:
+                    self._terminal_send_times.pop(session_id, None)
+                if replay is not None:
+                    self._agy_send_state(replay, now, forget=True)
+                if claim is not None or not last:
+                    return None
+                return self._hold_agy(tab, text, binding, operation_key, "seatWorking")
             enter_written = _agy_write_receipt(reply, session_id, len(paste.encode("utf-16-le")) // 2 + 1)
             # Refusals can attest to a paste without a byte count or session ID.
             byte_count = reply.get("bytes")
@@ -12213,6 +12823,9 @@ class ReservationService:
                              and reply.get("sessionId", session_id) == session_id)
             if not (enter_written or paste_written):
                 return result
+            if (not enter_written and reply.get("enterWritten") is False and reply.get("reason") == "session_revision"
+                    and reply.get("writeMayHaveOccurred") is not True):
+                enter_written = self._agy_enter(tab, before, guard, text)
             advance = None
             retry_until = time.monotonic() + AGY_STATUS_RETRY_WINDOW_SECONDS
             for attempt in range(2):
@@ -12227,14 +12840,14 @@ class ReservationService:
             credited = False
             if advance == 2 or (advance == 1 and paste_written):
                 credited = self._agy_paste_count(session_id, scope, input_revision + 1, record=True) > 0
-            # A physical snapshot cannot prove that invisible whitespace
-            # belongs to this paste, and the write cannot fence the agy log
-            # stream. Leave a partial paste for the operator to confirm.
+            # Without its Enter the body is the operator's to confirm.
             if not enter_written and advance != 2:
                 return result
             if not before.log:
                 return result
             earlier_inputs = input_revision - before.log.input_count - pastes
+            if quiet and before.log.input_count == logged:
+                earlier_inputs = 0
             if earlier_inputs < 0:
                 return result
             delivered_conversation = None
@@ -12255,6 +12868,8 @@ class ReservationService:
                             continue
                         result = {"result": "delivered"}
                         delivered_conversation = current.conversation
+                        if binding.conversation is None and delivered_conversation:
+                            self._agy_opened[session_id] = (binding.process.token, delivered_conversation)
                         if not credited:
                             self._agy_paste_count(session_id, scope, input_revision + 1, record=True)
                     break
@@ -12269,6 +12884,137 @@ class ReservationService:
                     # The durable provisional record still prevents replay.
                     _log_server_error("agy_send_result_store_failed")
             return result
+
+    def _agy_enter(self, tab, before, guard, text):
+        """Press the Enter mycmux refused because the seat's status changed right after the body went in.
+
+        Only Enter, never the body again, and only while the input count says that nobody has written to
+        the seat since, the same agy is in the same conversation and the input line shows this very body:
+        the rule of Claude Code seats (_confirm_outcome). mycmux checks the same four values once more.
+        A body left behind would turn away every later send from the phone.
+        """
+        for _ in range(AGY_ENTER_TRIES):
+            self.receipt_sleeper(AGY_INPUT_SETTLE_SECONDS)
+            try:
+                snapshot, fresh = _selection_expectations(tab, self.bridge)
+                current = _agy_binding(tab, self.bridge, snapshot=snapshot)
+                box = _agy_composer(tab, self.bridge)
+            except (BridgeError, SelectionError):
+                return False
+            if (len(fresh) != 8 or "null" not in fresh or _agy_write_advance(tab, before, guard, snapshot) != 1
+                    or current.conflict or not before.log or not current.log
+                    or not current.log.same_stream(before.log)
+                    or current.log.input_count != before.log.input_count
+                    or box is None or not box.holds(text)):
+                return False
+            try:
+                reply = _guarded_bridge_reply(self.bridge, tab["sessionId"], "--key", "enter", *fresh)
+            except BridgeError:
+                return False
+            if _agy_write_receipt(reply, tab["sessionId"], 1):
+                return True
+            if (reply.get("sent") is not False or reply.get("reason") != "session_revision"
+                    or reply.get("writeMayHaveOccurred") is True):
+                return False
+        return False
+
+    def _hold_agy(self, tab, text, binding, operation_key, reason):
+        """Keep a message the seat cannot take yet, for this very process and conversation."""
+        record = self.reserve(tab["sessionId"], text, reserve_reason=reason,
+                              terminal_tab={"id": tab.get("id"), "agentSessionId": binding.conversation},
+                              agy={"agentProcess": binding.fields()["agentProcess"], "operation": operation_key})
+        return {"result": "reserved", "id": record["id"], "seat": "busy", "reason": reason}
+
+    def _held_agy(self, session_id, text, operation_key):
+        """What became of the message kept for this very tap, when the phone asks again. Without a key
+        it is the one with the same text, as for a message sent at once (AGY_REPEAT_SECONDS)."""
+        since = time.time() - AGY_REPEAT_SECONDS
+        with self._lock:
+            row = next((dict(row) for row in reversed(self._records)
+                        if row.get("agent") == "agy" and row.get("sessionId") == session_id
+                        and row.get("operation") == operation_key
+                        and (operation_key or row.get("text") == text
+                             and (_parse_timestamp(row.get("createdAt")) or 0) > since)), None)
+        if row is None or row["status"] in {"canceled", "expired"}:
+            return None
+        if row["text"] != text:
+            raise ReservationError(409, "agyOperationChanged")
+        if row["status"] == "failed":
+            return {"result": "failed", "reason": "agyDeliveryUnconfirmed"} if row.get("claimId") else None
+        if row["status"] == "delivered":
+            return {"result": "delivered"}
+        return {"result": "reserved", "id": row["id"], "seat": "busy", "reason": row.get("reserveReason")}
+
+    def _deliver_held_agy(self, snapshot):
+        """Deliver a kept message, or leave it waiting (None)."""
+        reservation_id, session_id = snapshot["id"], snapshot["sessionId"]
+        process = snapshot.get("agentProcess")
+        claimed = False
+
+        def claim():
+            nonlocal claimed
+            with self._lock:
+                current = next((row for row in self._records if row.get("id") == reservation_id), None)
+                if current is None or current.get("status") != "pending":
+                    return False
+                self._claim_locked(current)
+                claimed = True
+                return True
+
+        result = None
+        try:
+            tab = next((row for row in _all_tabs(self.bridge("panes", "--all"))
+                        if row.get("sessionId") == session_id and row.get("id") == snapshot.get("tabId")), None)
+            if (tab is not None and process is None and not _runs_agy(tab) and not _other_cli(tab, "agy")
+                    and not _never_started(tab, snapshot)):
+                self._record_wait(reservation_id, "seatStarting")
+                return None
+            if tab is None or not _runs_agy(tab) or (process is None and _started_after(tab, snapshot)):
+                raise AgyConversationChanged(None)
+            expected = {"expectedAgentProcess": process, "expectedAgentSessionId": snapshot.get("agentSessionId")}
+            result = self._submit_agy(session_id, str(snapshot.get("text", "")),
+                                      {name: value for name, value in expected.items() if value}, None,
+                                      tab=tab, claim=claim)
+        except (BridgeError, ReservationError) as exc:
+            if claimed:  # written, or about to be: never again
+                result = {"result": "failed", "reason": "agyDeliveryUnconfirmed"}
+            elif isinstance(exc, BridgeError) or exc.reason == "bridgeUnavailable":
+                self._record_wait(reservation_id, "bridgeUnavailable")
+                return None
+            elif exc.reason in {"agyConversationChanged", "sendUnavailableShell"}:
+                # One reading can catch the seat between two states. Three in a row cannot.
+                missed = self._stale_observations.get(reservation_id, 0) + 1
+                self._stale_observations[reservation_id] = missed
+                body = getattr(exc, "body", {})
+                switched = process is not None and body.get("agentProcess") == process
+                if missed < 3:
+                    return None
+                return self._fail_pending(reservation_id, "conversation changed" if switched else "target gone")
+            else:
+                self._record_wait(reservation_id,
+                                  "questionOpen" if exc.reason == "selectionOpen" else "seatWorking")
+                return None
+        finally:
+            with self._lock:
+                self._inflight.discard(reservation_id)
+        self._stale_observations.pop(reservation_id, None)
+        with self._lock:
+            current = next((row for row in self._records if row.get("id") == reservation_id), None)
+            if current is not None and current.get("status") == "delivering":
+                if result is None:  # turned away before its first byte
+                    self._unclaim_locked(current)
+                    self._write_locked()
+                    return None
+                delivered = result["result"] == "delivered"
+                current.update(status="delivered" if delivered else "failed", updatedAt=_utc_now())
+                current.pop("reason", None)
+                if not delivered:
+                    current["reason"] = result.get("reason") or "agyDeliveryUnconfirmed"
+                self._write_locked()
+                return _public_reservation(current)
+        # Nothing was written: a draft stands in the PC's input line, or the message was called off.
+        self._record_wait(reservation_id, "seatBusy")
+        return None
 
     def _agy_replay_send(self, binding, payload, key, unbound, digest, now, *, keyed, retry_refusal=False):
         if payload.get("expectedAgentProcess", binding.process.token) != binding.process.token:
@@ -12322,7 +13068,8 @@ class ReservationService:
             _log_server_error("agy_paste_count_unavailable")
             return 0
 
-    def _agy_send_state(self, key, now, *, unbound=None, save=None, reason=None, bound_conversation=None):
+    def _agy_send_state(self, key, now, *, unbound=None, save=None, reason=None, bound_conversation=None,
+                        forget=False):
         # Commit the attempt before writing to the PTY. A lost HTTP response
         # or a process exit between Enter and receipt cannot cause a replay.
         path = self.state_path.with_name("agy-sends.db")
@@ -12334,6 +13081,10 @@ class ReservationService:
                 # server. Details share the lifetime of their operation.
                 db.execute("CREATE TABLE IF NOT EXISTS agy_send_detail (op TEXT PRIMARY KEY, expires REAL NOT NULL, "
                            "reason TEXT, bound_conversation TEXT)")
+                if forget:  # mycmux wrote nothing, so this was no attempt to keep a repeat from
+                    db.execute("DELETE FROM agy_send WHERE op=?", (key,))
+                    db.execute("DELETE FROM agy_send_detail WHERE op=?", (key,))
+                    return {}
                 if save is None:
                     rows = db.execute(
                         "SELECT s.op, s.digest, s.delivered, d.reason, d.bound_conversation FROM agy_send s "
@@ -12352,77 +13103,154 @@ class ReservationService:
             raise ReservationError(503, "stateWriteFailed") from exc
 
     def _terminal_ready(self, tab, launch_kinds_by_tab):
-        session_id = tab["sessionId"]
+        """The Codex seat as it is now, and whether a message can be written to it at once.
+
+        What was read goes along: _codexBaseline, its record; _codexScreen; _codexGuard, the conditions of the
+        write; _codexWait, what a message waits for; _codexEnded, when no Codex runs there any more.
+        """
+        session_id, wanted = tab["sessionId"], tab.get("agentSessionId")
         current = resolve_terminal_tab(session_id, self.bridge)
-        if (current.get("id") != tab.get("id")
-                or tab_agent(current, launch_kinds_by_tab) != "codex"
-                or (tab.get("agentSessionId") and
-                    current.get("agentSessionId") != tab["agentSessionId"])):
+
+        def wait(reason):
+            current.update(_codexWait=reason, _codexEnded=reason == "seatNotRunning")
+            return current, False
+
+        if current.get("id") != tab.get("id"):
             raise BridgeError("sessionNotAllowed")
-        state = codex_rollout_state(current.get("agentSessionId"))
-        if state is None:
+        if tab_agent(current, launch_kinds_by_tab) != "codex":
+            # A shell somebody typed codex into is a plain shell again some 40 seconds after Codex ended.
+            if wanted and _no_cli(current):
+                return wait("seatNotRunning")
+            raise BridgeError("sessionNotAllowed")
+        # Codex writes a conversation's record, and mycmux learns its id, with the first message.
+        name = current.get("agentSessionId")
+        if wanted and wanted != name and (name or current.get("_codexLeft")):
+            raise CodexConversationChanged
+        state = codex_rollout_state(name) if name else None
+        if name and state is None:
             raise BridgeError("codexRolloutUnavailable")
         current["_codexBaseline"] = state
-        if not state["idle"]:
-            return current, False
-        screen = self.bridge("read", "--session", session_id, "--lines", "20")
-        current["_codexScreen"] = screen
-        if codex_screen_blocks_send(screen, session_id):
-            return current, False
-        # Reading the optional screen is a race window. Recheck both identity
-        # and the append-only rollout before the one body/Enter transaction.
+        try:
+            # From before the screen is read: a key pressed after that turns the write away.
+            snapshot, current["_codexGuard"] = _selection_expectations(current, self.bridge)
+        except SelectionError:  # the terminal has ended
+            return wait("seatNotRunning")
+        screen = current["_codexScreen"] = self.bridge("read", "--session", session_id, "--lines", "80")
+        closed = codex_input_closed(screen, session_id, _screen_cursor(session_id, self.bridge),
+                                    runs=_codex_runs(current, snapshot), fresh=not name)
+        if closed == "seatNotRunning" or (wanted and not name):
+            # Whatever runs there has to name that conversation again before it gets anything.
+            return wait("seatNotRunning")
+        if state is not None and not _codex_turn_over(state, current):
+            return wait("seatWorking")
+        if closed or len(current["_codexGuard"]) != 8:
+            return wait(closed or "statusUnreadable")
+        # Reading the screen is a race window. Recheck both identity and the
+        # append-only rollout before the one body/Enter transaction.
         latest = resolve_terminal_tab(session_id, self.bridge)
-        if latest.get("id") != current.get("id") or latest.get("agentSessionId") != current.get("agentSessionId") or tab_agent(latest, launch_kinds_by_tab) != "codex":
+        if latest.get("id") != current.get("id") or tab_agent(latest, launch_kinds_by_tab) != "codex":
             raise BridgeError("sessionNotAllowed")
-        state = codex_rollout_state(current.get("agentSessionId"))
-        current["_codexBaseline"] = state
-        return current, bool(state and state["idle"])
+        if latest.get("agentSessionId") != name:
+            if name and latest.get("agentSessionId"):
+                raise CodexConversationChanged
+            return wait("seatWorking")  # between two conversations: the next look tells which
+        if name:
+            state = current["_codexBaseline"] = codex_rollout_state(name)
+            if state is None or not _codex_turn_over(state, latest):
+                return wait("seatWorking")
+        return current, True
 
     def _deliver_terminal(self, tab, text):
-        before = tab["_codexBaseline"]
+        """Write once, and wait for the record of it. GUARD_STALE_DELIVERY: nothing was written, and after a fresh
+        reading it may be."""
+        session_id, before, sent_at = tab["sessionId"], tab["_codexBaseline"], time.time()
         digest = hashlib.sha256(normalize_send_text(text).strip().encode("utf-8")).hexdigest()
         try:
             # The body is never replayed, including target_unmounted and an
             # ambiguous CLI error. A later matching rollout record is the proof.
-            confirmation = self.bridge("send", "--session", tab["sessionId"],
-                                       f"--text=\x1b[200~{text}\x1b[201~", "--key", "enter")
+            _, confirmation = _delivery_command(
+                self.bridge, "send", "--session", session_id, f"--text=\x1b[200~{text}\x1b[201~",
+                "--key", "enter", *tab["_codexGuard"])
         except BridgeError:
             confirmation = None
+        if isinstance(confirmation, dict) and _refused_unwritten(confirmation):
+            return False, GUARD_STALE_DELIVERY, None
+        ours = self._codex_inputs(tab)
         if text.lstrip().startswith("/") and isinstance(confirmation, dict) and (
                 (confirmation.get("ok") is True and confirmation.get("confirmed") is True
                  and confirmation.get("sent") is not False) or confirmation.get("enterWritten") is True):
-            try:
-                screen = read_claude_input_screen(tab, self.bridge)
-            except BridgeError:
-                pass
-            else:
-                if _unknown_dialog(screen, "codex") is not None:
-                    return True, None, screen
-        if self._codex_receipt(tab, before, digest):
+            taken, screen = self._codex_took_command(tab, text)
+            if taken:
+                return True, None, screen
+        if self._codex_receipt(tab, before, digest, sent_at):
             return True, None, None
         # Under load the body can land while its Enter is lost, leaving the text
         # unsent in the composer (seen 2026-09-13). Press Enter once more - never
-        # the body - and only while the screen shows this text still waiting.
+        # the body - and only while the screen shows this text still waiting and
+        # nobody at the PC has typed since: theirs can begin like ours.
+        guard = self._codex_inputs(tab)
         try:
-            screen = self.bridge("read", "--session", tab["sessionId"], "--lines", "40")
+            if len(guard) == 8 and guard[-1:] == ours[-1:] and self._codex_still_holds(tab, text)[0]:
+                _delivery_command(self.bridge, "send", "--session", session_id, "--key", "enter", *guard)
+                if text.lstrip().startswith("/"):
+                    # A command leaves nothing in the record, here as after the first Enter.
+                    taken, screen = self._codex_took_command(tab, text)
+                    if taken:
+                        return True, None, screen
+                if self._codex_receipt(tab, before, digest, sent_at):
+                    return True, None, None
         except BridgeError:
-            screen = None
-        if codex_composer_holds(screen, tab["sessionId"], text):
-            try:
-                self.bridge("send", "--session", tab["sessionId"], "--key", "enter")
-            except BridgeError:
-                pass
-            if self._codex_receipt(tab, before, digest):
-                return True, None, None
+            pass
         return False, "codexDeliveryUnconfirmed", None
 
-    def _codex_receipt(self, tab, before, digest) -> bool:
+    def _codex_inputs(self, tab):
+        """The conditions of a write now. The last one is how many inputs the seat has taken."""
+        try:
+            return _selection_expectations(tab, self.bridge)[1]
+        except (BridgeError, SelectionError):
+            return []
+
+    def _codex_still_holds(self, tab, text):
+        """Whether the text stands unsent in Codex's input line, and the screen that says so. Above a list or a page
+        Codex opened the text can stay in view, but there the cursor is hidden and Enter would choose a row."""
+        screen = read_claude_input_screen(tab, self.bridge)
+        cursor = _screen_cursor(tab["sessionId"], self.bridge)
+        return codex_composer_holds(screen, tab["sessionId"], text) and (cursor is None or cursor[0] >= 0), screen
+
+    def _codex_took_command(self, tab, text):
+        """A command (/status, /compact) leaves no message in the record. It was taken when its line is empty again or
+        a page stands over it, in two looks running, as the first can be from before anything was drawn."""
+        gone = 0
+        for _ in range(20):
+            self.receipt_sleeper(0.25)
+            try:
+                holds, screen = self._codex_still_holds(tab, text)
+            except BridgeError:
+                continue
+            if _unknown_dialog(screen, "codex") is not None:
+                return True, screen
+            gone = 0 if holds else gone + 1
+            if gone == 2:
+                return True, None
+        return False, None
+
+    def _codex_receipt(self, tab, before, digest, sent_at) -> bool:
+        agent_id = tab.get("agentSessionId")
         for attempt in range(80):
             if attempt:
                 self.receipt_sleeper(0.25)
-            state = codex_rollout_state(tab.get("agentSessionId"))
-            if state and state["identity"] == before["identity"] and state["path"] == before["path"]:
-                if any(offset >= before["size"] and value == digest for offset, value in state["users"]):
+            if not agent_id:
+                try:
+                    agent_id = resolve_terminal_tab(tab["sessionId"], self.bridge).get("agentSessionId")
+                except BridgeError:
+                    continue
+            state = codex_rollout_state(agent_id) if agent_id else None
+            if state and (before is None or (state["identity"] == before["identity"]
+                                             and state["path"] == before["path"])):
+                # A seat whose rollout was not known yet can turn out to be a resumed conversation
+                # that holds the same words from another day.
+                if any(value == digest and (offset >= before["size"] if before else at is None or at > sent_at - 1)
+                       for offset, value, at in state["users"]):
                     return True
         return False
 
@@ -12479,6 +13307,8 @@ class ReservationService:
         return None, ("seat ambiguous (stale tab)" if live else "seat not running (stale tab)")
 
     def worker_once(self) -> list[dict[str, Any]]:
+        with self._lock:
+            self._recover_loaded()  # only this thread delivers, so one still marked was cut off by an error
         self.cleanup()
         confirmed = self._confirm_pass()
         with self._lock:
@@ -12499,179 +13329,205 @@ class ReservationService:
             }
         updates = []
         launch_sessions = set()
-        #: Seats whose older reservation was refused stale this pass: later ones wait,
-        #: so sends to a seat keep their order (review 2026-12-12 #2).
-        stale_sessions: set[str] = set()
         for snapshot in pending:
             reservation_id = snapshot["id"]
             session_id = str(snapshot.get("sessionId", ""))
-            if session_id in stale_sessions:
-                continue
             is_terminal = snapshot.get("targetKind") == "term"
             launch_agent = snapshot.get("launchAgent")
             use_codex_send = is_terminal and launch_agent != "claude"
             answer_attention = False
-            with self._session_lock(session_id):
-                if self._confirming_for(session_id):
-                    self._record_wait(reservation_id, "awaitingPrevious")
-                    continue
-                try:
-                    if launch_agent:
-                        # Keep the launch queue in order, even if the seat changes state
-                        # during a pass. These rows belong to this tab and its original PTY.
-                        if session_id in launch_sessions:
-                            continue
-                        launch_sessions.add(session_id)
-                        tab = next((row for row in _all_tabs(self.bridge("panes", "--all"))
-                                    if row.get("sessionId") == session_id and row.get("id") == snapshot.get("tabId")), None)
-                        if tab is None:
-                            raise BridgeError("sessionNotAllowed")
-                        self._stale_observations.pop(reservation_id, None)
-                        agent_id = (_claude_session_id(tab) if launch_agent == "claude"
-                                    else tab.get("agentSessionId"))
-                        if (not _bridge_identifier(agent_id) or tab_agent(tab) != launch_agent
-                                or tab.get("processStatusReason") == "no_live_pty_session"):
-                            self._record_wait(reservation_id, "seatStarting")
-                            continue
-                        if use_codex_send:
-                            tab, is_ready = self._terminal_ready(tab, {})
-                            wait_reason = "seatBusy"
-                        else:
-                            is_ready, expectations, screen, wait_reason, answer_attention = (
-                                reservation_delivery_gate(tab, self.bridge))
-                            if not expectations:
-                                is_ready = False
-                    elif is_terminal:
-                        target = {"sessionId": session_id, "id": snapshot.get("tabId"),
-                                  "agentSessionId": snapshot.get("agentSessionId")}
-                        tab, is_ready = self._terminal_ready(target, {})
-                        agent_id = None
-                    else:
-                        if not SESSION_ID_RE.fullmatch(session_id):
-                            raise BridgeError("sessionNotAllowed")
-                        tabs = _reservation_tabs(self.bridge("panes", "--all"))
-                        candidates = [row for row in tabs if _claude_session_id(row) == session_id]
-                        if not candidates:
-                            raise BridgeError("sessionNotAllowed")
-                        tab = candidates[0]
-                        # Duplicate Claude ids always require a unique live target.
-                        stale = (len(candidates) > 1
-                                 or tab.get("processStatusReason") == "no_live_pty_session")
-                        if not stale:
-                            try:
+            try:
+                with self._session_lock(session_id):
+                    if snapshot.get("agent") == "agy" or launch_agent == "agy":
+                        if session_id not in launch_sessions:  # in order, one per pass
+                            launch_sessions.add(session_id)
+                            update = self._deliver_held_agy(snapshot)
+                            if update is not None:
+                                updates.append(update)
+                        continue
+                    agent = "codex" if use_codex_send else "claude"
+                    if self._confirming_for(session_id) or (not launch_agent and self._kept(
+                            {session_id}, agent, snapshot.get("agentSessionId"), before=reservation_id)):
+                        # One that waited, or was refused stale, this very pass included.
+                        self._record_wait(reservation_id, "awaitingPrevious")
+                        continue
+                    try:
+                        if launch_agent:
+                            # Keep the launch queue in order, even if the seat changes state
+                            # during a pass. These rows belong to this tab and its original PTY.
+                            if session_id in launch_sessions:
+                                continue
+                            launch_sessions.add(session_id)
+                            tab = next((row for row in _all_tabs(self.bridge("panes", "--all"))
+                                        if row.get("sessionId") == session_id and row.get("id") == snapshot.get("tabId")), None)
+                            if (tab is None or _other_cli(tab, launch_agent) or _started_after(tab, snapshot)
+                                    or _never_started(tab, snapshot)):
+                                raise BridgeError("sessionNotAllowed")
+                            self._stale_observations.pop(reservation_id, None)
+                            agent_id = (_claude_session_id(tab) if launch_agent == "claude"
+                                        else tab.get("agentSessionId"))
+                            if ((launch_agent == "claude" and not _bridge_identifier(agent_id))
+                                    or tab_agent(tab) != launch_agent
+                                    or tab.get("processStatusReason") == "no_live_pty_session"):
+                                self._record_wait(reservation_id, "seatStarting")
+                                continue
+                            if use_codex_send:
+                                tab, is_ready = self._terminal_ready(tab, {})
+                                if _codex_opened_older(tab, snapshot):
+                                    raise CodexConversationChanged
+                                # _codexWait is there only when it cannot be written now.
+                                wait_reason = tab.get("_codexWait") if tab.get("agentSessionId") else "seatStarting"
+                            else:
                                 is_ready, expectations, screen, wait_reason, answer_attention = (
                                     reservation_delivery_gate(tab, self.bridge))
-                            except BridgeError as exc:
-                                if exc.code != "sessionStateUnavailable":
-                                    raise
-                                stale = True
-                        if stale:
-                            tab, stale_reason = self._rebind_stale_reservation(
-                                tab, tabs, include_current=len(candidates) > 1)
-                            if tab is None:
-                                count = self._stale_observations.get(reservation_id, 0) + 1
-                                self._stale_observations[reservation_id] = count
-                                if count >= 3:
-                                    failed = self._fail_pending(reservation_id, stale_reason)
-                                    if failed is not None:
-                                        updates.append(failed)
-                                else:
-                                    self._record_wait(reservation_id, "seatNotRunning")
+                                if len(expectations) != 8:
+                                    is_ready = False
+                        elif is_terminal:
+                            target = {"sessionId": session_id, "id": snapshot.get("tabId"),
+                                      "agentSessionId": snapshot.get("agentSessionId")}
+                            tab, is_ready = self._terminal_ready(target, self.launch_kinds())
+                            if not snapshot.get("agentSessionId") and _started_after(tab, snapshot):
+                                raise BridgeError("sessionNotAllowed")
+                            if _codex_opened_older(tab, snapshot):
+                                raise CodexConversationChanged
+                            self._stale_observations.pop(reservation_id, None)
+                            agent_id = None
+                            wait_reason = tab.get("_codexWait")
+                        else:
+                            if not SESSION_ID_RE.fullmatch(session_id):
+                                raise BridgeError("sessionNotAllowed")
+                            tabs = _reservation_tabs(self.bridge("panes", "--all"))
+                            candidates = [row for row in tabs if _claude_session_id(row) == session_id]
+                            if not candidates:
+                                raise BridgeError("sessionNotAllowed")
+                            tab = candidates[0]
+                            if self._kept({tab.get("sessionId")}, agent, before=reservation_id):
+                                # One kept while the seat started, under the tab's own id.
+                                self._record_wait(reservation_id, "awaitingPrevious")
                                 continue
-                            is_ready, expectations, screen, wait_reason, answer_attention = (
-                                reservation_delivery_gate(tab, self.bridge))
-                        self._stale_observations.pop(reservation_id, None)
-                except BridgeError as exc:
-                    if not is_terminal:
-                        self._stale_observations.pop(reservation_id, None)
-                    if exc.code != "sessionNotAllowed":
-                        if not is_terminal or launch_agent:
-                            self._record_wait(reservation_id, "bridgeUnavailable")
-                        continue
-                    if launch_agent:
-                        missed = self._stale_observations.get(reservation_id, 0) + 1
-                        self._stale_observations[reservation_id] = missed
-                        if missed < 3:
-                            self._record_wait(reservation_id, "seatStarting")
+                            # Duplicate Claude ids always require a unique live target.
+                            stale = (len(candidates) > 1
+                                     or tab.get("processStatusReason") == "no_live_pty_session")
+                            if not stale:
+                                try:
+                                    is_ready, expectations, screen, wait_reason, answer_attention = (
+                                        reservation_delivery_gate(tab, self.bridge))
+                                except BridgeError as exc:
+                                    if exc.code != "sessionStateUnavailable":
+                                        raise
+                                    stale = True
+                            if stale:
+                                tab, stale_reason = self._rebind_stale_reservation(
+                                    tab, tabs, include_current=len(candidates) > 1)
+                                if tab is None:
+                                    count = self._stale_observations.get(reservation_id, 0) + 1
+                                    self._stale_observations[reservation_id] = count
+                                    if count >= 3:
+                                        failed = self._fail_pending(reservation_id, stale_reason)
+                                        if failed is not None:
+                                            updates.append(failed)
+                                    else:
+                                        self._record_wait(reservation_id, "seatNotRunning")
+                                    continue
+                                is_ready, expectations, screen, wait_reason, answer_attention = (
+                                    reservation_delivery_gate(tab, self.bridge))
+                            self._stale_observations.pop(reservation_id, None)
+                    except BridgeError as exc:
+                        if not is_terminal:
+                            self._stale_observations.pop(reservation_id, None)
+                        if exc.code != "sessionNotAllowed":
+                            if not is_terminal or launch_agent:
+                                self._record_wait(reservation_id, "bridgeUnavailable")
                             continue
-                    failed = self._fail_pending(reservation_id, "target gone")
-                    if failed is not None:
-                        updates.append(failed)
-                    continue
-                if not is_ready:
-                    if not is_terminal or launch_agent:
-                        self._record_wait(reservation_id, wait_reason or "statusUnreadable")
-                    continue
-                if not use_codex_send:
-                    try:
-                        screen, expectations = _ensure_composer_insert(
-                            tab, self.bridge, screen, expectations)
-                    except SelectionError as exc:
-                        self._record_wait(
-                            reservation_id,
-                            "questionOpen" if exc.reason == "selectionOpen" else "statusUnreadable",
+                        if is_terminal:
+                            # One reading can miss the tab, or catch it under another name. Three cannot.
+                            missed = self._stale_observations.get(reservation_id, 0) + 1
+                            self._stale_observations[reservation_id] = missed
+                            if missed < 3:
+                                if launch_agent:
+                                    self._record_wait(reservation_id, "seatStarting")
+                                continue
+                        failed = self._fail_pending(
+                            reservation_id, "conversation changed" if isinstance(exc, CodexConversationChanged) else "target gone")
+                        if failed is not None:
+                            updates.append(failed)
+                        continue
+                    if not is_ready:
+                        if (not is_terminal or launch_agent or snapshot.get("reserveReason")
+                                or wait_reason != "seatWorking"):
+                            self._record_wait(reservation_id, wait_reason or "statusUnreadable")
+                        continue
+                    if not use_codex_send:
+                        try:
+                            screen, expectations = _ensure_composer_insert(
+                                tab, self.bridge, screen, expectations)
+                        except SelectionError as exc:
+                            self._record_wait(
+                                reservation_id,
+                                "questionOpen" if exc.reason == "selectionOpen" else "statusUnreadable",
+                            )
+                            continue
+                        except BridgeError:
+                            self._record_wait(reservation_id, "bridgeUnavailable")
+                            continue
+                    with self._lock:
+                        current = next(
+                            (row for row in self._records if row.get("id") == reservation_id),
+                            None,
                         )
-                        continue
-                    except BridgeError:
-                        self._record_wait(reservation_id, "bridgeUnavailable")
-                        continue
-                with self._lock:
-                    current = next(
-                        (row for row in self._records if row.get("id") == reservation_id),
-                        None,
-                    )
-                    if current is None or current.get("status") != "pending":
-                        continue
-                    current["status"] = "delivering"
-                    current["claimId"] = uuid.uuid4().hex
-                    current["updatedAt"] = _utc_now()
-                    self._inflight.add(reservation_id)
-                    self._write_locked()
-                claude_id = None
-                if not use_codex_send:
-                    claude_id = agent_id if launch_agent == "claude" else (
-                        None if is_terminal else session_id)
-                mark = claude_transcript_mark(claude_id)
-                since = self.confirm_clock()
-                if use_codex_send:
-                    delivered, reason, _screen = self._deliver_terminal(tab, str(snapshot.get("text", "")))
-                else:
-                    delivered, reason, _screen = deliver_to_tab(
-                        tab, str(snapshot.get("text", "")), self.bridge,
-                        expectation_args=expectations, input_screen=screen,
-                        answer_attention=answer_attention,
-                        guard_default=claude_id is not None,
-                    )
-                with self._lock:
-                    self._inflight.discard(reservation_id)
-                    current = next(
-                        (row for row in self._records if row.get("id") == reservation_id),
-                        None,
-                    )
-                    if current is None or current.get("status") != "delivering":
-                        continue
-                    current["updatedAt"] = _utc_now()
-                    if not delivered and reason == GUARD_STALE_DELIVERY:
-                        # Refused before any byte was written: wait for the next pass,
-                        # which reads the seat again, instead of failing the send.
-                        current["status"] = "pending"
-                        current.pop("claimId", None)
-                        self._write_locked()
-                        stale_sessions.add(session_id)
-                        continue
-                    if (not delivered and claude_id is not None and not answer_attention
-                            and (reason or "delivery failed") in SEND_CONFIRM_REASONS):
-                        # Written, maybe taken late: confirm from the transcript, never resend.
-                        current["confirm"] = self._confirm_fields(tab, claude_id, mark, since, reason)
-                        self._write_locked()
-                        continue
-                    current["status"] = "delivered" if delivered else "failed"
-                    if delivered:
-                        current.pop("reason", None)
+                        if current is None or current.get("status") != "pending":
+                            continue
+                        self._claim_locked(current)
+                    claude_id = None
+                    if not use_codex_send:
+                        claude_id = agent_id if launch_agent == "claude" else (
+                            None if is_terminal else session_id)
+                    mark = claude_transcript_mark(claude_id)
+                    since = self.confirm_clock()
+                    if use_codex_send:
+                        delivered, reason, _screen = self._deliver_terminal(tab, str(snapshot.get("text", "")))
                     else:
-                        current["reason"] = reason or "delivery failed"
-                    self._write_locked()
-                    updates.append(_public_reservation(current))
+                        try:
+                            delivered, reason, _screen = deliver_to_tab(
+                                tab, str(snapshot.get("text", "")), self.bridge,
+                                expectation_args=expectations, input_screen=screen,
+                                answer_attention=answer_attention,
+                                guard_default=claude_id is not None,
+                            )
+                        except SelectionError:
+                            # A question opened after the gate, and nothing was written: past its first byte
+                            # deliver_to_tab reports what became of the message and raises nothing.
+                            delivered, reason, _screen = False, GUARD_STALE_DELIVERY, None
+                    with self._lock:
+                        self._inflight.discard(reservation_id)
+                        current = next(
+                            (row for row in self._records if row.get("id") == reservation_id),
+                            None,
+                        )
+                        if current is None or current.get("status") != "delivering":
+                            continue
+                        current["updatedAt"] = _utc_now()
+                        if not delivered and reason == GUARD_STALE_DELIVERY:
+                            # Refused before any byte was written: wait for the next pass,
+                            # which reads the seat again, instead of failing the send.
+                            self._unclaim_locked(current)
+                            self._write_locked()
+                            continue
+                        if (not delivered and claude_id is not None and not answer_attention
+                                and (reason or "delivery failed") in SEND_CONFIRM_REASONS):
+                            # Written, maybe taken late: confirm from the transcript, never resend.
+                            current["confirm"] = self._confirm_fields(tab, claude_id, mark, since, reason)
+                            self._write_locked()
+                            continue
+                        current["status"] = "delivered" if delivered else "failed"
+                        if delivered:
+                            current.pop("reason", None)
+                        else:
+                            current["reason"] = reason or "delivery failed"
+                        self._write_locked()
+                        updates.append(_public_reservation(current))
+            except Exception as exc:  # one record that cannot be handled must not hold up the ones after it
+                _log_local("reservation_worker", f"{type(exc).__name__}: {exc}", reservation_id)
         self.cleanup()
         return confirmed + updates
 
@@ -12761,29 +13617,52 @@ def _last_line_records(path: Path):
                     yield record
 
 
+def _user_record_text(message: dict[str, Any]) -> str:
+    content = message.get("content")
+    if isinstance(content, list):
+        first = content[0] if content else None
+        content = first.get("text") if isinstance(first, dict) and first.get("type") == "text" else None
+    return content if isinstance(content, str) else ""
+
+
+def _opens_no_turn(record: dict[str, Any], newer_is_output: bool) -> bool:
+    """/model and the like end inside the CLI: the output record, and the command and caveat
+    before it, open no turn. A skill's command has no such output; Claude answers it."""
+    if record.get("isCompactSummary") is True:
+        return True
+    text = _user_record_text(record["message"])
+    return text.startswith("<local-command-") or (newer_is_output and COMMAND_PREFIX_RE.match(text) is not None)
+
+
 def _claude_line_and_turn(path: Path) -> dict[str, Any] | None:
     """Stop once the latest display line and raw turn are known."""
     line: dict[str, Any] = {}
     turn_seen = False
+    local_output = False  # the newer record is a local command's output
+    turn_closed = False  # its duration was written, whatever its last words were marked
     visible = 0
     for record in _last_line_records(path):
         kind = record.get("type")
         message = record.get("message")
-        if not turn_seen and kind in ("user", "assistant") and isinstance(message, dict):
+        if not turn_seen and kind == "system" and record.get("subtype") == "turn_duration":
+            turn_closed = True
+        elif not turn_seen and kind == "user" and isinstance(message, dict) and _opens_no_turn(record, local_output):
+            local_output = True
+        elif not turn_seen and kind in ("user", "assistant") and isinstance(message, dict):
             turn_seen = True
             reason = message.get("stop_reason")
             if kind == "user":
-                turn = "in_turn"
-            elif reason in ("end_turn", "stop_sequence"):
-                turn = "ended"
-            elif reason == "tool_use":
+                turn = ("ended" if _user_record_text(message).startswith("[Request interrupted by user")
+                        else "in_turn")
+            elif reason in ("end_turn", "stop_sequence", "tool_use"):
+                # GPT in a claude-codex seat may call a tool under end_turn.
                 blocks = message.get("content")
-                turn = ("asking" if isinstance(blocks, list) and any(
-                    isinstance(block, dict) and block.get("type") == "tool_use"
-                    and block.get("name") == "AskUserQuestion" for block in blocks
-                ) else "in_turn")
+                tools = {block.get("name") for block in blocks if isinstance(block, dict)
+                         and block.get("type") == "tool_use"} if isinstance(blocks, list) else set()
+                turn = ("asking" if "AskUserQuestion" in tools else
+                        "in_turn" if tools or reason == "tool_use" else "ended")
             else:
-                turn = None
+                turn = "ended" if turn_closed else None
             if turn is not None:
                 line["turn"] = turn
                 timestamp = _parse_timestamp(record.get("timestamp"))
@@ -13116,6 +13995,356 @@ def get_workspace_payload(
     }
 
 
+class _SeatConsole:
+    """One seat's screen, and writes that mycmux refuses once anything was typed since it was read."""
+
+    def __init__(self, tab: dict[str, Any], bridge: Callable[..., Any]) -> None:
+        self.tab, self.bridge = tab, bridge
+        self.expectations: list[str] = []
+        self.snapshot: dict[str, Any] = {}
+
+    def read(self, *, settled: bool = False) -> dict[str, Any]:
+        """The screen, after the four values the next write is bound to. `settled` gives a key the
+        seat has already counted the moment it needs to be drawn."""
+        self.snapshot, self.expectations = _selection_expectations(self.tab, self.bridge)
+        if len(self.expectations) != 8:
+            raise SelectionError("termNotReady")
+        if settled:
+            time.sleep(AGY_INPUT_SETTLE_SECONDS)
+        return read_claude_input_screen(self.tab, self.bridge)
+
+    def lines(self, *, settled: bool = False) -> list[str]:
+        return self.read(settled=settled)["lines"]
+
+    def _write(self, *args: str) -> tuple[bool | None, dict[str, Any]]:
+        """Whether it went in; None when mycmux turned it away before its first byte."""
+        reply = _guarded_bridge_reply(self.bridge, self.tab["sessionId"], *args, *self.expectations)
+        if _refused_unwritten(reply):
+            return None, reply
+        return (reply.get("enterWritten") is True or reply.get("reason") == "submit_unconfirmed"
+                or reply.get("unverified") is True
+                or (reply.get("ok") is True and reply.get("confirmed") is True and reply.get("sent") is not False)), reply
+
+    def press(self, key: str) -> bool:
+        written, _ = self._write(*(("--text", key) if re.fullmatch(r"[a-z]", key) else ("--key", key)))
+        if written is False:
+            raise SelectionError("keyNotConfirmed")
+        return written is True
+
+    def submit(self, text: str) -> bool:
+        typed = dict(zip(self.expectations[::2], self.expectations[1::2]))
+        written, reply = self._write(f"--text=\x1b[200~{text}\x1b[201~", "--key", "enter")
+        if written is False:
+            if (reply.get("textWritten") is not True or reply.get("enterWritten") is not False
+                    or reply.get("writeMayHaveOccurred") is True):
+                raise SelectionError("keyNotConfirmed")
+            if not self._enter(text, typed):
+                raise SelectionError("textRemains")
+        return written is not None
+
+    def _enter(self, text: str, typed: dict[str, str]) -> bool:
+        """Press the Enter mycmux refused because the seat's status moved right after the command went in.
+
+        Only Enter, and only while nobody has written to the seat since and its input line shows this
+        very command. Left there it would turn away every later send (ReservationService._agy_enter).
+        """
+        for _ in range(AGY_ENTER_TRIES):
+            shown = _boxed_input(self.lines(settled=True))
+            now = dict(zip(self.expectations[::2], self.expectations[1::2]))
+            attention = self.snapshot["sessions"][0]["view"].get("attention") or {}
+            if (attention.get("kind") in BLOCKING_ATTENTION_KINDS or shown != text
+                    or now["--expect-epoch"] != typed["--expect-epoch"]
+                    or int(now["--expect-input-revision"]) != int(typed["--expect-input-revision"]) + 1):
+                return False
+            written, _ = self._write("--key", "enter")
+            if written is not None:
+                return written
+        return False
+
+
+class AgyModelList:
+    """What `agy models` prints. It takes over three seconds, so it is kept on disk for a day and
+    read again behind the request that found it old (or older than agy itself)."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self._lock = threading.Lock()
+
+    def _read(self) -> str:
+        with self._lock:
+            try:
+                completed = subprocess.run(
+                    [os.fspath(AGY_EXE), "models"], capture_output=True, text=True, encoding="utf-8", errors="replace",
+                    stdin=subprocess.DEVNULL, timeout=20, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            except (OSError, subprocess.SubprocessError):
+                return ""
+            if not seat_spec.agy_models(completed.stdout):
+                return ""
+            temporary = self.path.with_name(f"{self.path.name}.{uuid.uuid4().hex}.tmp")
+            try:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                temporary.write_text(completed.stdout, encoding="utf-8")
+                os.replace(temporary, self.path)
+            except OSError:
+                temporary.unlink(missing_ok=True)
+            return completed.stdout
+
+    def text(self, *, wait: bool = True) -> str:
+        """The list; with nothing kept yet, "" at once unless the caller can wait for agy."""
+        try:
+            installed = AGY_EXE.stat().st_mtime
+        except OSError:
+            return ""
+        try:
+            kept, at = self.path.read_text(encoding="utf-8"), self.path.stat().st_mtime
+        except OSError:
+            if wait:
+                return self._read()
+            kept, at = "", 0.0
+        if (time.time() - at > AGY_MODELS_SECONDS or installed > at) and not self._lock.locked():
+            threading.Thread(target=self._read, name="agy-models", daemon=True).start()
+        return kept
+
+
+class SeatSpecService:
+    """The models one Codex, claude-codex or Antigravity seat can be switched to, and the switch.
+
+    The phone switches a Claude Code seat itself, with /model and /effort through /send. The
+    other three need more than a line of text: Codex has two lists to walk and saves the PC's
+    default on Enter, claude-codex asks before it switches, and agy takes both in one name.
+    """
+
+    def __init__(self, reservations: "ReservationService", state_dir: Path) -> None:
+        self.reservations = reservations
+        self.agy_list = AgyModelList(state_dir / "agy-models.txt")
+
+    @property
+    def bridge(self) -> Callable[..., Any]:
+        return self.reservations.bridge
+
+    def models(self, kind: str, *, wait: bool = True) -> list[dict[str, Any]]:
+        if kind == "codex":
+            return seat_spec.codex_models(CODEX_MODELS_CACHE)
+        if kind == "claude-codex":
+            return seat_spec.claude_codex_models(_CLAUDE_CODEX_SETTINGS)
+        if kind == "antigravity":
+            return seat_spec.agy_models(self.agy_list.text(wait=wait))
+        return []
+
+    def pc_default(self, kind: str, models: list[dict[str, Any]]) -> dict[str, str | None] | None:
+        path = {"codex": CODEX_CONFIG, "claude-codex": _CLAUDE_CODEX_SETTINGS, "antigravity": AGY_SETTINGS}[kind]
+        return seat_spec.pc_default(kind, path, models)
+
+    def launch_payload(self, payload: Any) -> Any:
+        """agy takes a model and its effort as one name, so a menu row is spelled out before the launch."""
+        if not isinstance(payload, dict) or payload.get("target") != "agy":
+            return payload
+        row = next((row for row in self.models("antigravity") if row["id"] == payload.get("model")), None)
+        if row is None:
+            return payload
+        slugs = row["slugs"]
+        slug = slugs.get("") or slugs.get(payload.get("effort") or row["defaultEffort"])
+        if slug is None:
+            raise LaunchError(400, "launchEffortInvalid")
+        return {**{key: value for key, value in payload.items() if key != "effort"}, "model": slug}
+
+    def codex_screen_status(self, lines: Any) -> dict[str, Any] | None:
+        """The sessionStatus of a Codex seat that has no rollout yet, from its own footer."""
+        footer = seat_spec.codex_footer(lines, self.models("codex")) if isinstance(lines, list) and all(
+            isinstance(line, str) for line in lines) else None
+        return {**footer, "contextTokens": None, "at": _utc_now()} if footer else None
+
+    def _status(self, tab: dict[str, Any], kind: str, session_id: str) -> dict[str, Any]:
+        if kind == "codex":
+            codex_id = tab.get("agentSessionId")
+            status = codex_session_status(codex_id) if isinstance(codex_id, str) else None
+            return status or self.codex_screen_status(read_claude_input_screen(tab, self.bridge)["lines"]) or {}
+        if kind == "claude-codex":
+            return transcript_session_status(_claude_session_id(tab) or session_id, since=_run_started(tab, kind)) or {}
+        return _agy_status(_agy_screen_view(tab, self.bridge)) or {}
+
+    def _held(self, tab: dict[str, Any], kind: str, models: list[dict[str, Any]],
+              status: dict[str, Any]) -> dict[str, Any] | None:
+        """The row the seat is on now, or None when its own words do not say which one."""
+        name = status.get("model")
+        row = seat_spec.find_model(models, name)
+        if row is None and kind == "antigravity" and str(name).startswith("Orchestrator"):
+            # The footer of an Orchestrator names the model it directs with, not which of them it is.
+            answer = agy_screen.model_answer(read_claude_input_screen(tab, self.bridge)["lines"]) or ""
+            row = seat_spec.find_model(models, answer) if answer.startswith("Orchestrator") else None
+        return row
+
+    def _seat(self, session_id: str, launch_kinds: dict[str, str]) -> tuple[dict[str, Any], str, list[dict[str, Any]]]:
+        tab = _resolve_selection_tab(session_id, self.bridge)
+        kind = tab_app_kind(tab, launch_kinds)
+        models = self.models(kind)
+        if not models:
+            raise SelectionError("specUnavailable")
+        return tab, kind, models
+
+    def view(self, session_id: str, launch_kinds: dict[str, str]) -> dict[str, Any]:
+        tab, kind, models = self._seat(session_id, launch_kinds)
+        status = self._status(tab, kind, session_id)
+        row = self._held(tab, kind, models, status)
+        return {"models": seat_spec.offered(models),
+                "current": {"model": row["id"] if row else None, "effort": status.get("effort")}}
+
+    def switch(self, session_id: str, payload: Any, launch_kinds: dict[str, str]) -> dict[str, Any]:
+        name = payload.get("model") if isinstance(payload, dict) else None
+        effort = payload.get("effort") if isinstance(payload, dict) else None
+        tab, kind, models = self._seat(session_id, launch_kinds)
+        now = self._status(tab, kind, session_id)
+        held = self._held(tab, kind, models, now)
+        # Without a model only the effort changes, on whatever the seat is on by now.
+        target = held if name is None else next((row for row in models if row["id"] == name), None)
+        if name is None and effort is not None and target is None:
+            if kind != "claude-codex":
+                raise SelectionError("specUnavailable")
+            # Resumed on the PC it names its model with its first answer, and takes an effort before that.
+            target = {"id": None, "efforts": seat_spec.CLAUDE_EFFORTS}
+        if target is None or not (effort in target["efforts"] if effort is not None else name):
+            raise ReservationError(400, "specInvalid")
+        if effort is None and target["efforts"] and (now.get("effort") or kind != "claude-codex"):
+            # Only the model was chosen: the seat keeps its effort where the model has it. A claude-codex that was
+            # resumed on the PC has not said its effort yet, and one typed for it would change what nobody chose.
+            effort = now.get("effort") if now.get("effort") in target["efforts"] else target["defaultEffort"]
+        own_id = session_id if kind == "claude-codex" else tab["sessionId"]
+        with self.reservations._session_lock(own_id), _ask_session_lock(tab["sessionId"]):
+            if self.reservations._confirming_for(own_id):
+                raise SelectionError("termNotReady")
+            if held is not target or (effort and now.get("effort") != effort):
+                drive = {"codex": self._codex, "claude-codex": self._claude_codex, "antigravity": self._agy}[kind]
+                try:
+                    drive(tab, target, effort, models, launch_kinds)
+                except seat_switch.SwitchError as exc:
+                    raise SelectionError(exc.reason) from exc
+        status = self._status(tab, kind, session_id) or {"model": target["id"], "effort": effort}
+        return {"result": "switched", "sessionStatus": status}
+
+    def _codex(self, tab, target, effort, models, launch_kinds) -> None:
+        try:
+            current, ready = self.reservations._terminal_ready(tab, launch_kinds)
+        except BridgeError as exc:
+            if exc.code == "codexRolloutUnavailable":
+                raise SelectionError("termNotReady") from exc
+            raise
+        if not current.get("_codexEnded"):
+            _guard_selection(current, self.bridge, read_claude_input_screen(current, self.bridge), agent="codex")
+        if not ready:
+            raise SelectionError({"seatNotRunning": "seatNotRunning", "seatBusy": "textRemains"}.get(
+                current["_codexWait"], "termNotReady"))
+        session_id, console = current["sessionId"], _SeatConsole(current, self.bridge)
+        seat_switch.switch_codex(console, target["shown"], effort, lambda lines: codex_input_closed(
+            {"sessionId": session_id, "lines": lines}, session_id, _screen_cursor(session_id, self.bridge)) is None)
+
+        def switched() -> bool:
+            # The rollout names the setting the next turn uses. A seat that has had no message
+            # yet has no rollout, and says it on the screen only.
+            status = self._status(current, "codex", session_id)
+            if status:
+                return (status["model"], status["effort"]) == (target["id"], effort)
+            return f"Model changed to {target['id']} {effort} " in " ".join(" ".join(console.lines()).split()) + " "
+
+        if not seat_switch.until(switched, SPEC_CONFIRM_SECONDS):
+            raise SelectionError("specNotSwitched")
+
+    def _claude_codex(self, tab, target, effort, models, launch_kinds) -> None:
+        def holds(field: str, wanted: str) -> bool:
+            status = self._status(tab, "claude-codex", "")
+            row = seat_spec.find_model(models, status.get("model"))
+            return (row["id"] if row else None) == wanted if field == "model" else status.get("effort") == wanted
+
+        if target["id"] and not holds("model", target["id"]):
+            self._claude_command(tab, f"/model {target['id']}", target, lambda: holds("model", target["id"]))
+        if effort and not holds("effort", effort):
+            self._claude_command(tab, f"/effort {effort}", None, lambda: holds("effort", effort))
+
+    def _claude_command(self, tab, text: str, asked: dict[str, Any] | None, done: Callable[[], bool]) -> None:
+        """Type one command into an idle claude-codex seat and wait for the record of its answer."""
+        console, answered, picker = _SeatConsole(tab, self.bridge), False, None
+        for _ in range(seat_switch.REFUSALS):
+            state, _, reason = seat_state(tab, self.bridge, with_reason=True)
+            screen = console.read(settled=True)
+            _guard_selection(tab, self.bridge, screen)
+            if not claude_input_line_visible(screen):
+                raise SelectionError("seatNotRunning" if shell_prompt_visible(screen) else "termNotReady")
+            if claude_composer_holds_draft(screen):
+                raise SelectionError("textRemains")
+            # mycmux has no hook in claude-codex and calls it working for good; its transcript knows.
+            if state == "working" and _claude_codex_state(tab) == "idle" and not picker_screen.is_working(screen["lines"]):
+                state = "idle"
+            if state != "idle":
+                raise SelectionError("selectionOpen" if reason == "questionOpen" else "termNotReady")
+            _, console.expectations = _ensure_composer_insert(tab, self.bridge, screen, console.expectations)
+            watch = _keep_pc_default(text, _CLAUDE_CODEX_SETTINGS)
+            if console.submit(text):
+                break
+            claude_default_guard.end(watch)
+        else:
+            raise SelectionError("termNotReady")
+
+        def finished() -> bool:
+            nonlocal answered, picker
+            if done():
+                return True
+            try:
+                _, picker, _ = _selection_state(tab, self.bridge, console.read(), agent="claude")
+            except BridgeError:
+                return False  # one reading that failed: the question may be up, and nobody else answers it
+            if asked is not None and picker is not None and not answered:
+                chosen = next((row["text"] for row in picker["rows"] if row["cursor"]), "")
+                if (picker["title"] == "Switch model?" and "enter" in picker["keys"]
+                        and chosen.startswith(f"Yes, switch to {asked['label']}")):
+                    # Once: the owner chose this very model on the phone a moment ago.
+                    answered = True
+                    with contextlib.suppress(SelectionError):  # it may have gone in: the next reading tells
+                        answered = console.press("enter")
+            return False
+
+        if not seat_switch.until(finished, SPEC_COMMAND_SECONDS):
+            raise SelectionError("selectionOpen" if picker is not None else
+                                 "textRemains" if _boxed_input(console.lines()) == text else "specNotSwitched")
+        claude_default_guard.end(watch, claude_default_guard.SETTLE_SECONDS)
+
+    def _agy(self, tab, target, effort, models, launch_kinds) -> None:
+        session_id, slug = tab["sessionId"], target["slugs"][effort or ""]
+        wanted = f"{target['label']} ({seat_spec.AGY_EFFORT_LABELS[effort]})" if effort else target["label"]
+        console = _SeatConsole(tab, self.bridge)
+        for _ in range(seat_switch.REFUSALS):
+            screen = console.read(settled=True)
+            binding = _agy_binding(tab, self.bridge, snapshot=console.snapshot)
+            if not binding.process or binding.conflict:
+                raise SelectionError("termNotReady")
+            observed = _agy_screen_view(tab, self.bridge, screen=screen, check_draft=True)
+            refusal = ("textRemains" if observed.draft_present else
+                       {"idle": None, "stopped": "seatNotRunning", "attention": "selectionOpen",
+                        "blocked": "selectionOpen"}.get(observed.state, "termNotReady"))
+            if refusal:
+                raise SelectionError(refusal)
+            expectations, watch = console.expectations, _keep_pc_default(f"/model {slug}", AGY_SETTINGS)
+            if console.submit(f"/model {slug}"):
+                break
+            claude_default_guard.end(watch)
+        else:
+            raise SelectionError("termNotReady")
+
+        def switched() -> bool:
+            lines = read_claude_input_screen(tab, self.bridge)["lines"]
+            footer = agy_screen.observe(lines)
+            # The footer is what the seat runs on now, but an Orchestrator's names the model it
+            # directs with, and a narrow pane cuts the effort off. The answer says it there.
+            return (footer.model if effort and footer.effort else agy_screen.model_answer(lines)) == wanted
+
+        if not seat_switch.until(switched, SPEC_CONFIRM_SECONDS):
+            raise SelectionError("specNotSwitched")
+        claude_default_guard.end(watch, claude_default_guard.SETTLE_SECONDS)
+        if binding.log:
+            # agy's log lists no slash command. Without this a message sent within the quiet
+            # time would be measured against the paste and the Enter, and stay unconfirmed.
+            written = int(dict(zip(expectations[::2], expectations[1::2]))["--expect-input-revision"]) + 2
+            _agy_settled(session_id, binding.process, binding.log, written)
+
+
 def public_features(features: dict[str, bool] | None = None) -> dict[str, bool]:
     selected = dict(MACHINE["features"])
     if features is not None:
@@ -13173,6 +14402,7 @@ class PocketHTTPServer(ThreadingHTTPServer):
                               else SOCKET_BRIDGE if self.bridge is run_bridge else None)
         self.pc_status = create_pc_status(self)
         self.launcher = launch_service or LaunchService(bridge=self.bridge)
+        self.reservations.launch_kinds = lambda: self.launcher.launch_kinds_by_tab()
         # The harness room. An unconfigured machine gets a client that
         # answers hermesNotConfigured, so the route exists and says why
         # rather than 404ing as if the feature were unknown.
@@ -13206,6 +14436,7 @@ class PocketHTTPServer(ThreadingHTTPServer):
         #: it writes allowed_logins.json into with the folder the server it
         #: adopted actually reads, instead of trusting a health probe on 8994.
         self.state_dir = Path(state_dir).resolve()
+        self.seat_spec = SeatSpecService(self.reservations, self.state_dir)
         self.skill_shelf = skill_shelf.SkillShelf(
             self.state_dir, resolve_document=resolve_file_path, log=_log_server_error)
         self.skill_suggest = skill_suggest.SkillSuggest(
@@ -13314,11 +14545,20 @@ class PocketHTTPServer(ThreadingHTTPServer):
             return connected, views, generation
         kinds = self.launcher.launch_kinds_by_tab()
         for tab in _all_tabs(listing):
-            if tab_agent(tab, kinds) != "agy":
+            agent = tab_agent(tab, kinds)
+            if agent not in {"agy", "claude"}:
                 continue
             sid = tab["sessionId"]
             view = views.get(sid)
             if not isinstance(view, dict) or view.get("lifecycle") != "alive":
+                continue
+            if agent == "claude":
+                # mycmux names a question of Claude Code itself, and none of claude-codex's.
+                turn = _claude_codex_turn(tab)
+                if turn.get("turn") == "asking":
+                    views[sid] = {**view, "attention": {
+                        "kind": "input", "completed": False,
+                        "attention_id": f"claude-codex:{sid}:{_claude_session_id(tab)}:{turn.get('turnAt')}"}}
                 continue
             # The feed keys its projected views by PTY. The direct status
             # endpoint also carries that id inside the view.
@@ -13926,9 +15166,6 @@ class PocketHandler(BaseHTTPRequestHandler):
         if path == "/pocket/api/upload":
             try:
                 payload = self._read_upload_json_body()
-                if payload.get("seatKind") == "agy":
-                    self._send_json(400, {"error": "unsupportedType"})
-                    return
                 result = upload_service.handle_upload(
                     payload,
                     root=UPLOAD_ROOT,
@@ -14108,7 +15345,7 @@ class PocketHandler(BaseHTTPRequestHandler):
             return
         if path == "/pocket/api/launch":
             try:
-                payload = self._read_json_body()
+                payload = self.server.seat_spec.launch_payload(self._read_json_body())
                 result = self.server.launcher.launch(payload)
             except ValueError as exc:
                 self._send_json(400, {"error": str(exc)})
@@ -14143,6 +15380,9 @@ class PocketHandler(BaseHTTPRequestHandler):
         ask_prefix = "/pocket/api/talk/"
         if path.startswith(ask_prefix) and path.endswith("/picker/select"):
             self._serve_picker_select(path[len(ask_prefix):-len("/picker/select")])
+            return
+        if path.startswith(ask_prefix) and path.endswith("/spec"):
+            self._serve_talk_spec(path[len(ask_prefix):-len("/spec")], switch=True)
             return
         if path.startswith(ask_prefix) and path.endswith("/ask"):
             self._serve_talk_ask_post(path[len(ask_prefix):-len("/ask")])
@@ -14208,6 +15448,14 @@ class PocketHandler(BaseHTTPRequestHandler):
                 if not expectations:
                     self._send_json(409, {"error": "keyNotConfirmed"})
                     return
+                if terminal:
+                    # A tab started for Codex stays Codex in the launch record after it ends, and mycmux calls it
+                    # Codex for some 40 seconds more: a key there, Enter or an arrow, would be the shell's.
+                    runs = _codex_runs(tab, snapshot)
+                    if runs is False or (runs is None and codex_has_ended(self.server.bridge(
+                            "read", "--session", tab["sessionId"], "--lines", "80"), tab["sessionId"])):
+                        self._send_json(409, {"error": "seatNotRunning"})
+                        return
                 if not terminal:
                     screen = read_claude_input_screen(tab, self.server.bridge)
                     if shell_prompt_visible(screen) and not claude_input_line_visible(screen):
@@ -14706,6 +15954,25 @@ class PocketHandler(BaseHTTPRequestHandler):
         finally:
             lock.release()
 
+    def _serve_talk_spec(self, session_id: str, *, switch: bool) -> None:
+        """GET: the models this seat can be switched to. POST {"model", "effort"}: switch it, for this seat only."""
+        if not SESSION_ID_RE.fullmatch(session_id):
+            self._send_json(404, {"error": "sessionNotAllowed"})
+            return
+        kinds = self.server.launcher.launch_kinds_by_tab()
+        try:
+            if switch:
+                self._send_json(200, self.server.seat_spec.switch(session_id, self._read_json_body(), kinds))
+            else:
+                self._send_json(200, self.server.seat_spec.view(session_id, kinds))
+        except ValueError as exc:
+            self._send_json(400, {"error": str(exc)})
+        except ReservationError as exc:
+            self._send_json(exc.status, {"error": exc.reason})
+        except BridgeError as exc:
+            gone = exc.code == "sessionNotAllowed"
+            self._send_json(404 if gone else 503, {"error": exc.code if gone else "bridgeUnavailable"})
+
     def _serve_talk_ask(self, session_id: str) -> None:
         """Read a question, selection, unknown dialog, and transcript fallback."""
         if not SESSION_ID_RE.fullmatch(session_id):
@@ -15002,8 +16269,12 @@ class PocketHandler(BaseHTTPRequestHandler):
             # for the whole snapshot again. One listing, after the wait.
             if response.get("agent") != "agy":
                 try:
-                    response["pane"] = wait_pane_view(session_id, self.server.recent_listing(),
-                                                      launch_kinds, self.server.bridge)
+                    listing = self.server.recent_listing()
+                    response["pane"] = wait_pane_view(session_id, listing, launch_kinds, self.server.bridge)
+                    seat = _matching_tab(listing, session_id)
+                    since = _run_started(seat, tab_app_kind(seat, launch_kinds)) if seat is not None else None
+                    if since is not None:
+                        response["sessionStatus"] = transcript_session_status(session_id, since=since)
                 except BridgeError:
                     response["pane"] = None
         finally:
@@ -15186,6 +16457,7 @@ class PocketHandler(BaseHTTPRequestHandler):
                         query.get("workspaceId", [""])[0],
                         query.get("tabId", [""])[0],
                         self.server.cached_bridge,
+                        self.server.launcher.launch_kinds_by_tab(),
                     ),
                 )
                 return
@@ -15231,7 +16503,7 @@ class PocketHandler(BaseHTTPRequestHandler):
                 self._send_json(
                     200,
                     {
-                        "agents": launch_agent_rows(),
+                        "agents": launch_agent_rows(self.server.seat_spec),
                         "placements": list(LAUNCH_PLACEMENTS),
                         "defaultPlacement": DEFAULT_LAUNCH_PLACEMENT,
                     },
@@ -15362,6 +16634,9 @@ class PocketHandler(BaseHTTPRequestHandler):
                 )
                 return
             talk_prefix = "/pocket/api/talk/"
+            if path.startswith(talk_prefix) and path.endswith("/spec"):
+                self._serve_talk_spec(path[len(talk_prefix):-len("/spec")], switch=False)
+                return
             if path.startswith(talk_prefix) and path.endswith("/ask"):
                 self._serve_talk_ask(path[len(talk_prefix):-len("/ask")])
                 return
@@ -15439,7 +16714,7 @@ class PocketHandler(BaseHTTPRequestHandler):
                         talk_error(404, {"error": "sessionNotAllowed"}, "match")
                         return
                     if tab_agent(tab, launch_kinds) == "codex":
-                        codex_id = tab.get("agentSessionId")
+                        codex_id = _codex_named(tab, self.server.bridge).get("agentSessionId")
                 pane = _owning_pane(listing, tab)
                 talk_stage = "transcript"
                 agent = tab_agent(tab, launch_kinds)
@@ -15487,6 +16762,10 @@ class PocketHandler(BaseHTTPRequestHandler):
                     "canSend": True,
                     **agy_fields,
                 }
+                if response["appKind"] in SPEC_SWITCH_KINDS:
+                    # GET and POST /talk/{id}/spec answer for this seat. The phone switches a
+                    # Claude Code seat with /model and /effort, as it did before this existed.
+                    response["specSwitch"] = True
                 # Use the recorded seat launch, never the time a phone opened it.
                 tab_id = tab.get("id")
                 launched_at = (self.server.launcher.launch_times_by_tab().get(tab_id)
@@ -15534,6 +16813,9 @@ class PocketHandler(BaseHTTPRequestHandler):
                             **terminal,
                         }
                     )
+                    footer = self.server.seat_spec.codex_screen_status(terminal["lines"]) if agent == "codex" else None
+                    if footer:
+                        response["sessionStatus"] = footer
                 else:
                     response.update(
                         {
@@ -15546,8 +16828,9 @@ class PocketHandler(BaseHTTPRequestHandler):
                     if agent == "agy":
                         response["unknownStepTypes"] = page["unknownStepTypes"]
                     else:
-                        response["sessionStatus"] = (codex_session_status(codex_id) if agent == "codex"
-                                                     else transcript_session_status(session_id))
+                        response["sessionStatus"] = (
+                            codex_session_status(codex_id) if agent == "codex" else
+                            transcript_session_status(session_id, since=_run_started(tab, response["appKind"])))
                     if after is not None:
                         response["hasMore"] = bool(page.get("hasMore"))
                 if agent == "codex" and response.get("status") in {"working", "unobserved"}:
@@ -15556,7 +16839,7 @@ class PocketHandler(BaseHTTPRequestHandler):
                     # The rollout's turn records, or the empty prompt on a
                     # seat that has none yet, say whether a turn is running.
                     state = codex_rollout_state(codex_id) if codex_id is not None else None
-                    ready = (state["idle"] if state is not None
+                    ready = (_codex_turn_over(state, tab) if state is not None
                              else response.get("source") == "terminal"
                              and codex_screen_is_ready(response.get("lines")))
                     if ready:
@@ -16443,6 +17726,9 @@ def main() -> None:
     shelf = getattr(httpd, "skill_shelf", None)
     if shelf is not None:
         shelf.start()
+    seats = getattr(httpd, "seat_spec", None)
+    if seats is not None:
+        seats.agy_list.text(wait=False)  # read behind the start, so that the first launch menu has it
     try:
         if os.name != "nt":
             # Leave delegated seats alive and shut down the local waiters.

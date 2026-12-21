@@ -21,7 +21,9 @@ _STREAM = re.compile(
     _PREFIX + rb"(Streaming conversation ([0-9a-f-]{36})|Stopping conversation stream)\s*$",
 )
 _INPUT = re.compile(_PREFIX + rb'HandleUserInput called with text: (".*")$')
-_SENT = re.compile(_PREFIX + rb"Sending user message to conversation ([0-9a-f-]{36}) \(items=\d+, media=\d+\)$")
+# agy 1.6.1 added a third count: "(items=1, media=0, tags=0)".
+_SENT = re.compile(_PREFIX + rb"Sending user message to conversation ([0-9a-f-]{36}) "
+                   rb"\(items=\d+, media=\d+(?:, [a-z_]+=\d+)*\)$")
 _LOG_HEAD = 16 * 1024
 _LOG_TAIL = 2 * 1024 * 1024
 _LOG_LINE = 64 * 1024

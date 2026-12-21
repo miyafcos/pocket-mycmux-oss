@@ -9,8 +9,10 @@ import unicodedata
 
 
 _RULE = re.compile(r"^[\u2500-\u2501]{20,}$")
+#: A pane too narrow for all of it loses the last parts first: "auto <dot> Orchestrator" at 52 columns.
 _FOOTER = re.compile(
-    r"(?P<mode>auto|plan|accept[ -]edits) \u00b7 (?P<model>.+) \u00b7 (?P<effort>low|medium|high|xhigh|max)$"
+    r"(?:^|\s{2})(?P<mode>auto|plan|accept[ -]edits) \u00b7 (?P<model>\S.*?)"
+    r"(?: \u00b7 (?P<effort>low|medium|high|xhigh|max))?$"
 )
 _SHORT_FOOTER = re.compile(r"(?:\? for shortcuts|Gemini .+ \u00b7 (?:low|medium|high|xhigh|max))$")
 _EMPTY_HINT = "Auto mode: edits & safe commands auto-approved (shift+tab to cycle)"
@@ -20,6 +22,16 @@ _APPROVAL_MARKER = "Requesting permission for:"
 _APPROVAL_QUESTION = "Run this command?"
 _APPROVAL_FOOTER = "\u2191/\u2193 Navigate \u00b7 tab Amend \u00b7 ctrl+g edit/expand command"
 _QUESTION_FOOTER = "\u2191/\u2193 Navigate \u00b7 enter Select \u00b7 esc Skip"
+#: agy's footer while messages typed on the PC wait for the turn to end. There is no such queue in an idle seat.
+_QUEUED_FOOTER = "Press up to edit queued"
+_TRUST_HEADING = "Accessing workspace:"
+_TRUST_QUESTION = "Do you trust the contents of this project?"
+_TRUST_CHOICES = ["Yes, I trust this folder", "No, exit"]
+_TRUST_FOOTER = "\u2191/\u2193 Navigate \u00b7 enter Confirm"
+#: How the input box shows a paste of many rows or letters, and the rows scrolled out of it.
+_FOLDED_PASTE = re.compile(r"\[Pasted text #\d+ (?:\+\d+ lines|\d+ chars)\]")
+_ROWS_ABOVE = re.compile(r"\u2191 \d+ more lines?")
+_MODEL_ANSWER = re.compile(r"(?:\u23bf\s+)?Model (?:already )?set to (?P<name>\S.*)")
 _BUSY = re.compile(r"^[\u2800-\u28ff] +\S")
 _UNSAFE_TEXT = re.compile(r"[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\ufffd]")
 
@@ -32,25 +44,39 @@ class Screen:
     draft_present: bool = False
 
 
+def _is_empty_hint(text: str) -> bool:
+    """agy's hint on an empty input line. A pane too narrow for it ends it with "..."."""
+    return text == _EMPTY_HINT or (len(text) >= 12 and text.endswith("...")
+                                   and _EMPTY_HINT.startswith(text[:-3].rstrip()))
+
+
 def observe(lines: list[str]) -> Screen:
     tail = [line.strip() for line in lines if line.strip()]
     footer = _FOOTER.search(tail[-1]) if tail else None
     if footer is None:
         return Screen("unobserved")
     model, effort = footer["model"], footer["effort"]
-    suffix = {"xhigh": "XHigh"}.get(effort, effort.capitalize())
-    if not model.endswith(f" ({suffix})"):
-        model = f"{model} ({suffix})"
+    if effort:
+        suffix = {"xhigh": "XHigh"}.get(effort, effort.capitalize())
+        if not model.endswith(f" ({suffix})"):
+            model = f"{model} ({suffix})"
     composer = len(tail) >= 4 and _RULE.fullmatch(tail[-4]) and _RULE.fullmatch(tail[-2])
-    if composer and tail[-3] in {">", "> " + _EMPTY_HINT}:
+    if composer and (tail[-3] == ">" or (tail[-3].startswith("> ") and _is_empty_hint(tail[-3][2:]))):
         if tail[-1].startswith("? for shortcuts"):
             return Screen("idle", model, effort)
-        if tail[-1].startswith("esc to cancel") and any(_BUSY.match(row) for row in tail[-7:-4]):
+        if (tail[-1].startswith(_QUEUED_FOOTER)
+                or tail[-1].startswith("esc to cancel") and any(_BUSY.match(row) for row in tail[-7:-4])):
             return Screen("working", model, effort)
     if len(tail) >= 2 and tail[-2] in {_APPROVAL_FOOTER, _QUESTION_FOOTER}:
         return Screen("attention", model, effort)
     # A draft, slash menu, startup dialog, or another overlay owns the keys.
     return Screen("blocked", model, effort)
+
+
+def model_answer(lines: list[str]) -> str | None:
+    """The model the newest /model on the screen was answered with."""
+    answers = (_MODEL_ANSWER.fullmatch(line.strip()) for line in reversed(lines))
+    return next((match["name"] for match in answers if match), None)
 
 
 @dataclass(frozen=True)
@@ -62,6 +88,21 @@ class Composer:
     @property
     def empty(self):
         return self.rows == ("",) and self.at_end
+
+    def holds(self, body: str) -> bool:
+        """Whether the box shows this pasted body and nothing else. It wraps rows, so blanks count only at the end."""
+        def blanks(row):
+            return len(row) - len(row.rstrip(" "))
+
+        rows, last = self.rows, body.rstrip("\n")  # agy drops the newlines a paste ends with
+        if not self.at_end or not rows[-1].strip():
+            return False
+        if len(rows) == 1 and _FOLDED_PASTE.fullmatch(rows[0]):
+            return True
+        scrolled = len(rows) > 1 and _ROWS_ABOVE.fullmatch(rows[0].strip()) is not None
+        shown = "".join("".join(rows[1:] if scrolled else rows).split())
+        whole = "".join(body.split())
+        return blanks(rows[-1]) == blanks(last) and (whole.endswith(shown) if scrolled else whole == shown)
 
 
 def _cell_text(runs, cols):
@@ -117,7 +158,7 @@ def composer(screen):
         return None
 
     body = [line[2:].rstrip(" ") for line, _ in (first, *continuations)]
-    if body == [_EMPTY_HINT] and footer.startswith("? for shortcuts") and col_at == 2:
+    if len(body) == 1 and _is_empty_hint(body[0]) and footer.startswith("? for shortcuts") and col_at == 2:
         body = [""]
         end_at = 2
     else:
@@ -145,6 +186,27 @@ def _choices(lines):
         else:
             return [], None
     return options, cursor
+
+
+def trust_question(lines, *, terminal_session_id=None, agent_process=None):
+    """What a new agy asks about a folder it was never started in, before it draws its input line."""
+    tail = [line.strip() for line in lines if line.strip()]
+    if len(tail) < 7 or tail[-2] != _TRUST_FOOTER or observe(lines).state != "blocked":
+        return None
+    rows = tail[-4:-2]
+    cursors = [index for index, row in enumerate(rows, 1) if row.startswith("> ")]
+    asked = max((i for i, line in enumerate(tail[:-4]) if line == _TRUST_QUESTION), default=-1)
+    heading = max((i for i, line in enumerate(tail[:max(asked, 0)]) if line == _TRUST_HEADING), default=-1)
+    if [row.removeprefix("> ") for row in rows] != _TRUST_CHOICES or len(cursors) != 1 or not 0 <= heading < asked - 1:
+        return None
+    # A long folder name is cut into rows wherever the pane ends.
+    folder, why = "".join(tail[heading + 1:asked]), " ".join(tail[asked + 1:-4])
+    ask = {"kind": "single", "question": "\n".join(part for part in (_TRUST_QUESTION, folder, why) if part),
+           "options": [{"index": index, "label": label, "description": "", "role": "option"}
+                       for index, label in enumerate(_TRUST_CHOICES, 1)], "multi_select": False}
+    identity = [terminal_session_id, agent_process, "trust", ask]
+    fingerprint = hashlib.sha256(json.dumps(identity, ensure_ascii=True, sort_keys=True).encode("ascii")).hexdigest()
+    return {"ask": ask, "cursor": cursors[0], "fingerprint": fingerprint, "approval": False, "startup": True}
 
 
 def selection(lines, conversation, pending, *, terminal_session_id=None, agent_process=None):

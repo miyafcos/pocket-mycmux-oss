@@ -6665,8 +6665,9 @@ function reconcileOptimistic(sessionId, events, reservations) {
       lane.status = message.status;
     }
     const match = reflected.find(({ event, key }) => {
-      // A matching history row cannot override the outcome of an agy POST.
-      if (message.agy && message.status !== "sent") return false;
+      // A matching history row cannot override the outcome of an agy POST. One the PC
+      // kept has its outcome once its record says it was delivered.
+      if (message.agy && !["sent", "reservedDelivered"].includes(message.status)) return false;
       if (message.baselineReady === false) return false;
       if (event.text !== message.text || claimed.has(key)) return false;
       if (message.eventBaseline) {

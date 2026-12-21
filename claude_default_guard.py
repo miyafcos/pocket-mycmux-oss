@@ -12,6 +12,8 @@ running seat on the model and effort it switched to (/status still says haiku).
 
 So, just before such a command is written to a Claude seat, the file's bytes are
 kept, and until WATCH_SECONDS after the last such command the file is watched.
+A caller that learns sooner what became of its command ends its part early (end):
+at once when nothing was written, SETTLE_SECONDS after the seat answered.
 Each time the saved defaults differ from the kept ones they are put back:
 - byte for byte, when nothing but the defaults (and the dropped mycmux marks)
   differs;
@@ -20,7 +22,12 @@ Each time the saved defaults differ from the kept ones they are put back:
 The changed file is kept at <settings>.pocket-guard.bak before each write. A
 write that fails (the file held open on Windows) is tried again on the next poll.
 
-ponytail: one watch for the whole server with the oldest bytes as the defaults;
+claude-codex is the same CLI on a settings.json of its own, and Antigravity saves
+`/model <name>` as "model" in a settings.json of its own (agy 1.6.1). Measured
+2026-12-20: both leave the running seat on the model it switched to when the file is
+put back. The caller names the file; each file has its own watch.
+
+ponytail: one watch per settings file with the oldest bytes as the defaults;
 a default chosen on the PC itself within the window is put back too. Per-seat
 watches would need to know which seat wrote the file, which the file never says.
 """
@@ -32,6 +39,7 @@ import re
 import threading
 import time
 from datetime import datetime, timezone
+from itertools import count
 from pathlib import Path
 from typing import Any, Callable
 
@@ -39,13 +47,19 @@ from typing import Any, Callable
 SPEC_KEYS = ("model", "effortLevel", "modelSettings")
 #: A late Enter on a send being confirmed can land well after the write itself.
 WATCH_SECONDS = 120.0
+#: The CLI saves the file before it answers, so this only has to cover a few polls.
+SETTLE_SECONDS = 5.0
 POLL_SECONDS = 0.25
 COMMAND_RE = re.compile(r"\s*/(?:model[ \t]+\S[^\n]*|effort[ \t]+(?!max\s*$)\S[^\n]*)\s*")
 
 Log = Callable[[dict[str, Any]], None]
+#: One command's part of a watch, as arm() gives it out.
+Token = tuple[Path, int]
 
 _lock = threading.Lock()
-_watch: dict[str, Any] | None = None
+#: settings file -> {command: when its part of the watch ends}
+_watches: dict[Path, dict[int, float]] = {}
+_numbers = count(1)
 
 
 def settings_path() -> Path:
@@ -70,10 +84,12 @@ def _rest(data: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in _unmarked(data).items() if k not in SPEC_KEYS}
 
 
-def _note(log: Log | None, outcome: str, data: dict[str, Any] | None = None, error: str | None = None) -> None:
+def _note(log: Log | None, outcome: str, path: Path, data: dict[str, Any] | None = None,
+          error: str | None = None) -> None:
     if not log:
         return
-    entry: dict[str, Any] = {"at": datetime.now(timezone.utc).isoformat(), "outcome": outcome}
+    entry: dict[str, Any] = {"at": datetime.now(timezone.utc).isoformat(), "outcome": outcome,
+                             "file": path.as_posix()}
     if data is not None:
         entry["changed"] = {k: data.get(k) for k in SPEC_KEYS if k != "modelSettings"}
     if error:
@@ -128,41 +144,44 @@ def restore(path: Path, before: bytes, log: Log | None = None) -> str:
             temporary.unlink(missing_ok=True)
         except OSError:
             pass
-        _note(log, "writeFailed", now, f"{type(exc).__name__}: {exc}")
+        _note(log, "writeFailed", path, now, f"{type(exc).__name__}: {exc}")
         return "writeFailed"
-    _note(log, outcome, now)
+    _note(log, outcome, path, now)
     return outcome
 
 
 def arm(text: str, log: Log | None = None,
         clock: Callable[[], float] = time.monotonic,
-        sleep: Callable[[float], None] = time.sleep) -> bool:
-    """Called just before `text` is written to a Claude seat. Returns whether a
-    watch now covers it."""
-    global _watch
+        sleep: Callable[[float], None] = time.sleep,
+        path: Path | None = None) -> Token | None:
+    """Called just before `text` is written to a seat whose CLI saves its defaults in
+    `path` (Claude Code's settings when omitted). Returns what end() takes, or None when
+    no watch covers it."""
     if not saves_default(text):
-        return False
-    path = settings_path()
+        return None
+    path = path or settings_path()
     with _lock:
-        if _watch is not None:
-            # One watch at a time keeps the oldest bytes: a second switch
+        token = (path, next(_numbers))
+        watch = _watches.get(path)
+        if watch is not None:
+            # One watch per file keeps the oldest bytes: a second switch
             # before the first save must not take the first save as the default.
-            _watch["until"] = clock() + WATCH_SECONDS
-            return True
+            watch[token[1]] = clock() + WATCH_SECONDS
+            return token
         try:
             before = path.read_bytes()
         except OSError:
-            return False
-        _watch = {"until": clock() + WATCH_SECONDS}
+            return None
+        _watches[path] = {token[1]: clock() + WATCH_SECONDS}
 
     def run() -> None:
-        global _watch
         seen = before
         try:
             while True:
                 with _lock:
-                    if _watch is None or clock() > _watch["until"]:
-                        _watch = None  # decided and cleared in one hold of the lock
+                    watch = _watches.get(path)
+                    if watch is None or clock() > max(watch.values()):
+                        _watches.pop(path, None)  # decided and cleared in one hold of the lock
                         return
                 sleep(POLL_SECONDS)
                 try:
@@ -179,19 +198,30 @@ def arm(text: str, log: Log | None = None,
                     except OSError:
                         pass
         except Exception as exc:  # noqa: BLE001 - never leave a dead watch armed
-            _note(log, "guardFailed", None, f"{type(exc).__name__}: {exc}")
+            _note(log, "guardFailed", path, None, f"{type(exc).__name__}: {exc}")
             with _lock:
-                _watch = None
+                _watches.pop(path, None)
 
     try:
         threading.Thread(target=run, name="claude-default-guard", daemon=True).start()
     except RuntimeError:
         with _lock:
-            _watch = None
-        return False
-    return True
+            _watches.pop(path, None)
+        return None
+    return token
+
+
+def end(token: Token | None, seconds: float = 0.0, clock: Callable[[], float] = time.monotonic) -> None:
+    """What became of the command is known, so a default chosen on the PC from now on is its owner's."""
+    if token is None:
+        return
+    path, number = token
+    with _lock:
+        watch = _watches.get(path)
+        if watch is not None and number in watch:
+            watch[number] = min(watch[number], clock() + seconds)
 
 
 def watching() -> bool:
     with _lock:
-        return _watch is not None
+        return bool(_watches)

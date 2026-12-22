@@ -171,7 +171,7 @@ window.STRINGS = {
   draftReady: "下書き済",
   unreplied: "未返信",
   urgent: "至急",
-  mailP4: "メール返信はこれから実装します (P4)。件数だけ先に出しています",
+  mailP4: "メール返信はこれから実装します。件数だけ先に出しています",
   composerPlaceholder: "メッセージ",
   quickBuiltinLabel: "/compact",
   quickBuiltinHint: "会話を圧縮する (既定)",

@@ -5215,7 +5215,7 @@ button, summary, select, input:not([type="hidden"]), textarea,
 /* Keep the separator inside the 60px composer content box. */
 .talk-composer { border-top: 0; box-shadow: inset 0 1px 0 var(--line-divider); }
 
-/* DAN2G C: reading width, quiet metadata, and states with no transcript. */
+/* Reading width, quiet metadata, and states with no transcript. */
 .event.assistant { max-width: 100%; }
 .chat-markdown > :first-child { margin-top: 0; }
 .chat-markdown > :last-child { margin-bottom: 0; }
@@ -5249,7 +5249,7 @@ button, summary, select, input:not([type="hidden"]), textarea,
 }
 @media (prefers-reduced-motion: reduce) { .terminal-output.is-loading::before { animation: none; } }
 
-/* DAN2G D: a compact menu, a shared right edge, and continuous list dividers. */
+/* A compact menu, a shared right edge, and continuous list dividers. */
 .mail-swipe-toggle {
   top: var(--space-3); right: var(--space-4); width: 28px; height: 28px;
   min-width: 0; min-height: 0; transform: none; border: 0; background: transparent;
@@ -5275,7 +5275,7 @@ button, summary, select, input:not([type="hidden"]), textarea,
 .situation-head .agent-row-mark svg { width: 14px; height: 14px; }
 .situation-none { display: none; margin-inline: var(--space-4); }
 
-/* DAN2G E: closed panels have no shadow; each workspace has one outer surface. */
+/* Closed panels have no shadow; each workspace has one outer surface. */
 .navigation-drawer:not(.is-open) .drawer-panel { box-shadow: none; }
 .drawer-overlay { border-radius: 0; }
 .drawer-panel .compact-tab .status-pill.working { display: none; }
@@ -5321,7 +5321,7 @@ button, summary, select, input:not([type="hidden"]), textarea,
   box-shadow: var(--card-shadow); pointer-events: none; z-index: 3;
 }
 
-/* DAN2G F: one selection frame, with all launch controls visible in landscape. */
+/* One selection frame, with all launch controls visible in landscape. */
 .launch-kind-card.selected { outline: 0; border-color: var(--accent); }
 .launch-preset-chip.selected { outline: 0; box-shadow: inset 0 0 0 2px var(--accent); }
 .launch-preset-list {
@@ -5339,7 +5339,7 @@ button, summary, select, input:not([type="hidden"]), textarea,
   .launch-content { padding-top: var(--space-2); }
 }
 
-/* DAN2G H: title/body metadata roles and painted chips share a small scale. */
+/* Title/body metadata roles and painted chips share a small scale. */
 .mail-draft-button, .mail-send-button { background: var(--accent); color: var(--primary-on); }
 .situation-name, .mail-from, .launch-kind-label { font-size: var(--text-body); font-weight: 600; }
 .drawer-panel .compact-tab .talk-title, .drawer-panel .group-title { font-size: var(--text-secondary); font-weight: 600; }
@@ -5370,19 +5370,19 @@ button, summary, select, input:not([type="hidden"]), textarea,
 .launch-kind-card { grid-template-columns: minmax(0, 1fr); }
 .launch-kind-label { min-width: 0; width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-/* DAN2G I: reserve the actual mail composer height in the scrolling screen. */
+/* Reserve the actual mail composer height in the scrolling screen. */
 #app .screen:has(> .mail-composer) { display: flex; flex-direction: column; }
 #app .screen > .mail-composer { flex-shrink: 0; }
 #app .screen:has(> .mail-composer) > .topbar { flex-shrink: 0; }
 #app .screen > .mail-thread-content { flex: 1 0 auto; display: flex; flex-direction: column; justify-content: flex-end; }
 
-/* DAN2G B: the painted glyph follows the title above a subtitle; its hit box stays 44px. */
+/* The painted glyph follows the title above a subtitle; its hit box stays 44px. */
 #app .topbar:has(.agent-meta) .drawer-toggle svg { transform: translateY(calc(-1 * var(--space-2))); }
 @media (orientation: landscape) and (max-height: 500px) {
   #app .topbar:has(.agent-meta) .drawer-toggle svg { transform: none; }
 }
 
-/* DAN5A: a question the seat is asking (AskUserQuestion), answered here.
+/* A question the seat is asking (AskUserQuestion), answered here.
    It sits directly above the composer, in the conversation's column. */
 #app .talk-screen > .ask-card {
   flex-shrink: 0;

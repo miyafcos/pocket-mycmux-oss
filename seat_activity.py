@@ -211,7 +211,7 @@ class DispatchIndex:
         # A stopped opener is still listed, so its stopped workers fold under it
         # (2026-12-10: background seats sit under their parent, opened on demand).
         # A seat that is still running never folds under a stopped one, so a
-        # live mothership or a moving worker stays in sight.
+        # live parent seat or a moving worker stays in sight.
         resting = {key: tab for key, tab in live.items() if not is_file(tab)
                    and tab.get("lifecycle") != "declared" and key not in parents}
         labels = {str(tab.get("label") or tab.get("title")): key for key, tab in parents.items()}

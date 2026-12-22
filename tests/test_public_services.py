@@ -92,3 +92,41 @@ def test_constructor_validates_features_before_constructing_services() -> None:
     assert isinstance(first.value, ast.Call)
     assert isinstance(first.value.func, ast.Name)
     assert first.value.func.id == "public_features"
+
+
+class SyntheticLaunchError(RuntimeError):
+    def __init__(self, status: int, code: str) -> None:
+        super().__init__(code)
+        self.status = status
+        self.code = code
+
+
+def agy_launch_payload() -> Callable[..., Any]:
+    """SeatSpecService.launch_payload alone, run against a synthetic agy menu (no agy, no server)."""
+    module = ast.parse((ROOT / "server.py").read_text(encoding="utf-8"))
+    service = next(node for node in module.body if isinstance(node, ast.ClassDef) and node.name == "SeatSpecService")
+    method = next(node for node in service.body if isinstance(node, ast.FunctionDef) and node.name == "launch_payload")
+    isolated = ast.Module(body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0), method], type_ignores=[])
+    ast.fix_missing_locations(isolated)
+    namespace: dict[str, Any] = {"Any": Any, "LaunchError": SyntheticLaunchError}
+    exec(compile(isolated, "public-seat-spec-method", "exec"), namespace)
+    menu = [{"id": "demo", "label": "Demo", "slugs": {"medium": "demo-medium", "high": "demo-high"},
+             "efforts": ["medium", "high"], "defaultEffort": "medium"}]
+    spec = SimpleNamespace(models=lambda kind: menu if kind == "antigravity" else [])
+    return lambda payload: namespace["launch_payload"](spec, payload)
+
+
+@pytest.mark.parametrize("effort", [["high"], {"level": "high"}, 3])
+def test_agy_launch_refuses_an_effort_that_is_not_text(effort: Any) -> None:
+    launch_payload = agy_launch_payload()
+    with pytest.raises(SyntheticLaunchError) as refused:
+        launch_payload({"target": "agy", "model": "demo", "effort": effort})
+    assert (refused.value.status, refused.value.code) == (400, "launchEffortInvalid")
+
+
+def test_agy_launch_still_spells_out_named_and_default_efforts() -> None:
+    launch_payload = agy_launch_payload()
+    assert launch_payload({"target": "agy", "model": "demo", "effort": "high"}) == {"target": "agy", "model": "demo-high"}
+    assert launch_payload({"target": "agy", "model": "demo"}) == {"target": "agy", "model": "demo-medium"}
+    with pytest.raises(SyntheticLaunchError):
+        launch_payload({"target": "agy", "model": "demo", "effort": "max"})

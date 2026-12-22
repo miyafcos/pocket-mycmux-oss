@@ -718,7 +718,7 @@ RESEARCH_SEAT_ACCEPTED_HTML = "report.accepted.html"
 #: falls back to the render that does shrink them.
 RESEARCH_SEAT_HTML_MAX_BYTES = 24 * 1024 * 1024
 #: Minutes before the seat deadline by which report.html must be in place;
-#: after that the seat skips it and writes DONE.md (review S1, 2026-12-09).
+#: after that the seat skips it and writes DONE.md.
 RESEARCH_SEAT_HTML_CUTOFF_MINUTES = 20
 #: The seat renders index.html and sends it to the hub itself, writing the
 #: send's stdout here (the research seat finishes the page and the send itself rather than handing them to Pocket). Pocket only records
@@ -774,7 +774,7 @@ TALK_WAIT_MAX_TIMEOUT = 30
 # the cheapest request the server has. Its budget is sized so that every
 # open talk screen (phone and web, several per seat while a phone re-opens
 # one) is watched, and the ordinary-request budget below is what is left
-# over once the whole watcher budget is in use (260916-pocket-feel-server).
+# over once the whole watcher budget is in use.
 TALK_WAIT_PER_SESSION = 4
 TALK_WAIT_GLOBAL = 48
 #: Told to a caller the watcher pool cannot take, as a jittered "come back in"
@@ -832,7 +832,7 @@ HTTP_BODY_TIMEOUT_SECONDS = 10.0
 HTTP_ORDINARY_CONCURRENT = 48
 HTTP_MAX_CONCURRENT = TALK_WAIT_GLOBAL + HTTP_ORDINARY_CONCURRENT
 #: One line per request: when, what, how long, how big, which kind of client.
-#: Never the query string or the body (260916-pocket-feel-server).
+#: Never the query string or the body.
 ACCESS_LOG_PATH = STATE_DIR / "access.jsonl"
 ACCESS_LOG_MAX_BYTES = 5 * 1024 * 1024
 #: The phone's own measurements, one event per line, same rotation.
@@ -853,7 +853,7 @@ PAD_TOKEN_HEADER = "X-Pocket-Pad"
 
 
 # --- Per-request timing and the phone's own measurements ---------------------
-# (260916-pocket-feel-server) Until now the only record of how the server
+# Until now the only record of how the server
 # behaved was the send log, so a slow home screen or a saturated watcher pool
 # could only be guessed at from the phone's side. One line per request, and a
 # place for the phone to put its own timings, make the next "it feels slow"
@@ -1391,7 +1391,7 @@ SHELL_ROW_RE = re.compile(r"^\s*(?:PS\s+[^>\r\n]*>|[A-Za-z]:\\[^>\r\n]*>|[$#>](?
 CODEX_PROMPT_LINE_RE = re.compile(
     r"^\s*[\u203a\u00bb](?:\s|$)"
 )
-# DAN2F 1c: exact empty-prompt text captured by the mother lane on Codex 0.154.0.
+# Exact empty-prompt text observed on Codex 0.154.0.
 CODEX_EMPTY_PROMPT_TEXT = "Ask Codex to do anything"
 CODEX_STATUS_BAR_LINE_RE = re.compile(
     r"^\s*Context\s",
@@ -6666,7 +6666,7 @@ _SEAT_HTML_SAFE_REF_RE = re.compile(r"^(?:data:|#|about:blank$|$)", re.IGNORECAS
 _SEAT_HTML_LOADED_LINK_RELS = {"stylesheet", "preload", "modulepreload", "import"}
 _SEAT_HTML_CHARSET_RE = re.compile(r"""<meta\b[^>]*charset\s*=\s*["']?\s*utf-?8""", re.IGNORECASE)
 # A comment body cannot contain "-->", so a failed match cannot retry ways of
-# splitting the comments (`.*?` there made it exponential, review R3-S1).
+# splitting the comments (`.*?` there made it exponential).
 _SEAT_HTML_END_RE = re.compile(r"</(?:html|body)\s*>(?:\s|<!--(?:(?!-->).)*-->)*$", re.IGNORECASE | re.DOTALL)
 
 
@@ -9959,7 +9959,7 @@ def resolve_terminal_tab(
     raise BridgeError("sessionNotAllowed")
 
 
-# --- AskUserQuestion, answered from the phone (DAN5A) -----------------------
+# --- AskUserQuestion, answered from the phone -------------------------------
 # The terminal is authoritative for focus and the current selection. Always
 # read the visible screen and bind it to the status and pending tool when present.
 # Only the bridge chooses keys. Pocket owns one-shot claims and review history.
@@ -11643,7 +11643,7 @@ def _delivery_screen_check(
             break
     if not current_line or not prompt_re.match(current_line):
         return False, "current input line was not identified"
-    # DAN2F 1c: Codex renders this captured placeholder inside its empty prompt.
+    # Codex renders this captured placeholder inside its empty prompt.
     # It is not text left over from a multiline delivery (Claude is unchanged).
     prompt = prompt_re.match(current_line)
     if prompt_re is CODEX_PROMPT_LINE_RE and current_line[prompt.end():].strip() == CODEX_EMPTY_PROMPT_TEXT:
@@ -14142,8 +14142,12 @@ class SeatSpecService:
         row = next((row for row in self.models("antigravity") if row["id"] == payload.get("model")), None)
         if row is None:
             return payload
+        effort = payload.get("effort")
+        if effort is not None and not isinstance(effort, str):
+            # A list or an object names no effort; looking it up would raise TypeError and answer 500.
+            raise LaunchError(400, "launchEffortInvalid")
         slugs = row["slugs"]
-        slug = slugs.get("") or slugs.get(payload.get("effort") or row["defaultEffort"])
+        slug = slugs.get("") or slugs.get(effort or row["defaultEffort"])
         if slug is None:
             raise LaunchError(400, "launchEffortInvalid")
         return {**{key: value for key, value in payload.items() if key != "effort"}, "model": slug}

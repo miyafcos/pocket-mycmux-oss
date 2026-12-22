@@ -20,7 +20,7 @@ const INTERNAL_FILE_EXTENSIONS = new Set([
 // Tailscale publishes each machine under its own name and does not fail over
 // between them, so the page does it. When this origin stops answering, the
 // shell - still served by the service worker - walks over to the other
-// machine instead of asking anyone to retype a URL (REQ_mac_support.md R1).
+// machine instead of asking anyone to retype a URL.
 const ENTRY_ORIGINS = Object.freeze([]);
 const ENTRY_MACHINE_NAMES = Object.freeze({});
 // A static asset, so the probe needs no CSRF token and no CORS header: an
@@ -522,7 +522,7 @@ const talkSendInFlight = new Map();
 let displayedCache = null;
 let drawerDisplayedCache = null;
 let activeTalkView = null;
-// The AskUserQuestion card of the talk screen on show, if any (DAN5A).
+// The AskUserQuestion card of the talk screen on show, if any.
 let activeAskCard = null;
 const ASK_POLL_MS = 3000;
 // answer-ask takes one observed step per key; a multiSelect is several.
@@ -5118,7 +5118,7 @@ function quickCommandRow(input, storageKey, target) {
 // close button while a seat was working, a round button with a round mark in
 // it: it read as record, and appearing and vanishing with every two-second
 // poll it blinked. Esc belongs to the PC and to Slack ("stop that"); the key
-// API stays on the server for them (docs/REQUIREMENTS.md: no stop button).
+// API stays on the server for them. The phone has no stop button on purpose.
 
 function sendNormalizationCount(value) {
   return [...value.matchAll(/\r\n|[\x00-\x09\x0b-\x1f\x7f-\x9f\u2028\u2029]/g)]
@@ -7857,7 +7857,7 @@ function updateThinkingState(state, status, assistantKey, delivered = false) {
   return next;
 }
 
-// --- AskUserQuestion card (DAN5A) ------------------------------------------
+// --- AskUserQuestion card --------------------------------------------------
 // The server reads the seat's screen with the bridge's own parser and answers
 // through its answer-ask (digit keys, verified step by step). This card only
 // shows what was read and says which row was chosen; it never picks keys.

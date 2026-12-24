@@ -14979,8 +14979,13 @@ class PocketHandler(BaseHTTPRequestHandler):
             # `tailscale serve` also answers this PC's own Tailscale address. It
             # signs such a request with the owner's login and adds the value by
             # itself, so another account on this PC would get in that way.
-            own = (status.get("Self") or {}).get("TailscaleIPs") or []
-            allowed = keyed and self.headers.get("X-Forwarded-For") not in own
+            allowed = keyed
+            if logins:  # relayed; with no login only a direct local probe is left
+                # Refused until this PC's addresses and the sender are both
+                # known: the status can be unreadable right after start.
+                own = (status.get("Self") or {}).get("TailscaleIPs")
+                source = self.headers.get("X-Forwarded-For")
+                allowed = bool(keyed and own and source and source not in own)
         if not allowed:
             self._identity_reject = ("accessKey" if not keyed
                                      else "identityUnavailable" if own_login is None else "notAllowed")

@@ -110,6 +110,12 @@ def resolve_state_dir(argv: list[str] | None = None, environ: Any = None) -> Pat
 #: included).
 STATE_DIR = resolve_state_dir()
 
+# The app that starts this server passes a value it makes anew. With it set,
+# every request has to arrive under /<value>/ (the app puts it in the `tailscale
+# serve` target), because any program on this PC can reach the loopback port and
+# write whatever headers it likes. Popped so that no child process inherits it.
+ACCESS_KEY = os.environ.pop("POCKET_ACCESS_KEY", "")
+
 # The login snapshots follow --state-dir too: beside server.py may be a folder
 # the server cannot write to (an installed app). With no override this is the
 # folder it always used.
@@ -14886,19 +14892,26 @@ class PocketHandler(BaseHTTPRequestHandler):
         started = time.monotonic()
         if not super().parse_request():
             return False
+        keyed = True
+        if ACCESS_KEY:
+            # Taken off here, so that nothing below routes or logs the value.
+            head, _, rest = self.path[1:].partition("/")
+            keyed = secrets.compare_digest(head.encode(), ACCESS_KEY.encode())
+            if keyed:
+                self.path = "/" + rest.lstrip("/")
         try:
             path = unquote(urlsplit(self.path).path)
         except ValueError:
             self.send_error(400)
             return False
-        if path != "/pocket" and not path.startswith("/pocket/"):
+        if keyed and path != "/pocket" and not path.startswith("/pocket/"):
             return True
         # health used to skip this. mycmux's two callers pass either way (the
         # local probe is loopback with Host 127.0.0.1:8994, the certificate
         # warm-up goes through Serve with the owner's header), so the exception
         # only let a tailnet stranger read workspace names and bridge errors,
         # and made the Funnel-returns-403 guarantee untrue for one route.
-        allowed = self._authorize_identity()
+        allowed = self._authorize_identity(keyed)
         if not allowed:
             try:
                 record_access(
@@ -14930,7 +14943,7 @@ class PocketHandler(BaseHTTPRequestHandler):
         )
         return live is not None and origin == live
 
-    def _authorize_identity(self) -> bool:
+    def _authorize_identity(self, keyed: bool = True) -> bool:
         logins = self.headers.get_all("Tailscale-User-Login", [])
         login = logins[0] if logins else None
         status = self.server.tailscale_status.get()
@@ -14960,8 +14973,15 @@ class PocketHandler(BaseHTTPRequestHandler):
             )
             allowed = (self.client_address[0] in {"127.0.0.1", "::1"}
                        and local_host and not relayed)
+        if ACCESS_KEY and allowed:
+            # `tailscale serve` also answers this PC's own Tailscale address. It
+            # signs such a request with the owner's login and adds the value by
+            # itself, so another account on this PC would get in that way.
+            own = (status.get("Self") or {}).get("TailscaleIPs") or []
+            allowed = keyed and self.headers.get("X-Forwarded-For") not in own
         if not allowed:
-            self._identity_reject = "identityUnavailable" if own_login is None else "notAllowed"
+            self._identity_reject = ("accessKey" if not keyed
+                                     else "identityUnavailable" if own_login is None else "notAllowed")
             self._send_json(403, {"error": "notAllowed", "you": {"login": login}})
             return False
         self._identity_status = status

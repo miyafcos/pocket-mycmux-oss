@@ -55,7 +55,8 @@ def get(port: int, path: str):
 
 
 @contextlib.contextmanager
-def running_server(tmp_path: Path):
+def running_server(tmp_path: Path, extra_env: dict[str, str] | None = None,
+                   ready: str = "/pocket/api/hello"):
     """The real server on a free port, started the bundle's way. Yields
     (port, state_folder); the process is ended afterwards."""
     state = tmp_path / "state"
@@ -69,6 +70,7 @@ def running_server(tmp_path: Path):
         if key in {"SYSTEMROOT", "PATH", "TEMP", "TMP"}
     }
     env.update(USERPROFILE=str(home), HOME=str(home), PYTHONDONTWRITEBYTECODE="1", MYCMUX_RUNTIME_DIR=str(home / ".mycmux"))
+    env.update(extra_env or {})
     process = subprocess.Popen(
         [sys.executable, "-I", "-S", "-B", "-X", "utf8", "-c", LAUNCHER, str(ROOT), str(state), str(port)],
         env=env,
@@ -84,7 +86,7 @@ def running_server(tmp_path: Path):
             if process.poll() is not None:
                 raise AssertionError("server exited early:\n" + (process.stdout.read() if process.stdout else ""))
             try:
-                get(port, "/pocket/api/hello")
+                get(port, ready)
                 break
             except OSError:
                 if time.monotonic() > deadline:

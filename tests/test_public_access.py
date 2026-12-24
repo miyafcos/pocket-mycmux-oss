@@ -10,6 +10,7 @@ import http.client
 import json
 import re
 import time
+import urllib.parse
 from email.message import Message
 from pathlib import Path
 from types import SimpleNamespace
@@ -62,6 +63,17 @@ def test_the_port_answers_only_under_the_value(tmp_path: Path) -> None:
         for path in state.rglob("*"):
             if path.is_file() and path.suffix != ".lock":  # Windows keeps locks unreadable
                 assert KEY.encode() not in path.read_bytes(), path.name
+
+
+def test_login_files_are_not_handed_out(tmp_path: Path) -> None:
+    with running_server(tmp_path) as (port, _state):
+        home = tmp_path / "home"
+        names = {"notes.txt": 200, "oauth_creds.json": 403, "MyCreds.txt": 403,
+                 "hosts.yml": 403, "Hosts.YML": 403, "hosts.yaml.txt": 200}
+        for name, expected in names.items():
+            (home / name).write_text("synthetic", encoding="utf-8")
+            query = urllib.parse.urlencode({"path": str(home / name)})
+            assert answer(port, "GET", f"/pocket/api/file?{query}")[0] == expected, name
 
 
 @pytest.mark.parametrize(("value", "keyed", "source", "allowed"), [

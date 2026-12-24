@@ -1556,6 +1556,8 @@ DENIED_FILE_SEGMENT_PATTERNS = (
     "*credentials*",
     "*token*",
     "*secret*",
+    "*creds*",
+    "hosts.yml",
     "id_rsa*",
     "id_ed25519*",
     "id_ecdsa*",

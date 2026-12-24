@@ -15245,23 +15245,6 @@ class PocketHandler(BaseHTTPRequestHandler):
                 return
             self._send_json(200, {"job": job})
             return
-        if path == "/pocket/api/quota/login":
-            try:
-                import quota_login
-                payload = self._read_json_body()
-                product = payload.get("product")
-                if not isinstance(product, str):
-                    raise ValueError("quotaSwitchFailed")
-                quota_service.quota_payload(force=True)
-                result = quota_login.LOGIN.start(product)
-            except ValueError as exc:
-                self._send_json(409 if str(exc) == "quotaLoginBusy" else 400, {"error": str(exc)})
-                return
-            except Exception:
-                self._send_json(500, {"error": "quotaSwitchFailed"})
-                return
-            self._send_json(200, result)
-            return
         if path == "/pocket/api/quota/switch":
             try:
                 payload = self._read_json_body()
@@ -16366,10 +16349,6 @@ class PocketHandler(BaseHTTPRequestHandler):
                 except AccountAPIError:
                     value = quota_service.quota_payload()
                 self._send_json(200, value)
-                return
-            if path == "/pocket/api/quota/login":
-                import quota_login
-                self._send_json(200, quota_login.LOGIN.status())
                 return
             if path == "/pocket/api/file/meta":
                 raw_path = query.get("path", [""])[0]

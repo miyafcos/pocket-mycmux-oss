@@ -76,6 +76,16 @@ def test_login_files_are_not_handed_out(tmp_path: Path) -> None:
             assert answer(port, "GET", f"/pocket/api/file?{query}")[0] == expected, name
 
 
+def test_the_login_entrance_is_closed(tmp_path: Path) -> None:
+    with running_server(tmp_path) as (port, _state):
+        origin = f"http://127.0.0.1:{port}"
+        token = json.loads(answer(port, "GET", "/pocket/api/session")[1])["csrfToken"]
+        headers = {"Content-Type": "application/json", "Origin": origin, "X-Pocket-CSRF": token}
+        # Not a product name, so that nothing is ever started by this test.
+        assert answer(port, "POST", "/pocket/api/quota/login", headers, '{"product": 0}')[0] == 404
+        assert answer(port, "GET", "/pocket/api/quota/login")[0] == 404
+
+
 @pytest.mark.parametrize(("value", "keyed", "source", "allowed"), [
     (KEY, True, "100.64.0.9", True),             # the owner's phone
     (KEY, True, "100.64.0.1", False),            # this PC, through its own address

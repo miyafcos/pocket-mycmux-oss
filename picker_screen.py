@@ -204,10 +204,12 @@ def composer_cells(shot: dict[str, Any]) -> Composer | None:
 
 
 def own_cursor(shot: dict[str, Any]) -> bool:
-    """Whether a hidden cursor can stand in the input line: on the one Claude Code draws, or where the copy of the
-    screen shows nothing. On a page such as /tasks it stands on the sign of the chosen row."""
+    """Whether a hidden cursor can stand in the input line: in a box that is there, on the one Claude Code draws, or
+    where the copy of the screen shows nothing. It draws none while the terminal has no focus. On a page such as
+    /tasks the cursor stands on the sign of the chosen row."""
     col, row = shot["cursor"]["col"], shot["lines"][-shot["rows"]:][shot["cursor"]["row"]]
-    return all(run[5] & _REVERSE for run in row if run[2].strip() and run[0] <= col < run[0] + run[1] * len(run[2]))
+    return composer_cells(shot) is not None or all(
+        run[5] & _REVERSE for run in row if run[2].strip() and run[0] <= col < run[0] + run[1] * len(run[2]))
 
 
 def is_working(lines: list[str]) -> bool:

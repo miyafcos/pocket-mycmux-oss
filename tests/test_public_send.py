@@ -19,27 +19,28 @@ def cells(col, text, flags=0):
 
 
 class Terminal:
-    def __init__(self, draft="", suggestion="", drawn=True, own_cursor=False, elsewhere=None, lost=False, page=None, long=False):
+    def __init__(self, draft="", suggestion="", drawn=True, own_cursor=False, elsewhere=None, lost="", page=None, long=False, focus=True):
         self.draft, self.suggestion, self.drawn = draft, suggestion, drawn
         self.own_cursor = own_cursor  # Claude Code hides the terminal's cursor and draws one itself
         self.elsewhere = elsewhere  # where the cursor is while the input line does not take what is typed
-        self.lost = lost  # the input line is missing from mycmux's copy of the screen
+        self.lost = lost  # which of mycmux's two copies of the screen the input line is missing from
         self.page = page  # what stands under the hidden cursor of a page in place of the input line
         self.long = long  # the end of a long seat, which no longer tells that the cursor was hidden
+        self.focus = focus  # Claude Code draws no cursor while its terminal has none
         self.aside, self.messages, self.stashes, self.redraws, self.revision = None, [], 0, 0, 7
 
-    def rows(self):
+    def rows(self, copy=""):
         if not self.drawn:
             return [[] for _ in range(8)]
         shown = [cells(2, self.draft)] if self.draft else [cells(2, self.suggestion, FAINT)] if self.suggestion else []
-        if self.own_cursor and not self.elsewhere:
+        if self.own_cursor and self.focus and not self.elsewhere:
             shown = ([cells(2, self.suggestion[0], REVERSE), cells(3, self.suggestion[1:], FAINT)] if self.suggestion and not self.draft
                      else [*shown, cells(2 + len(self.draft), " ", REVERSE)])
         box = [[cells(0, RULE)], [cells(0, "\u276f"), *shown], [cells(0, RULE)]]
         if self.page:
             box = [[cells(0, "\u2594" * 80)], [cells(2, *self.page), cells(4, "Earlier in this session (0)")], [cells(2, "esc to close")]]
         return [[cells(0, "\u25cf An answer.")], [], [cells(65, "draft stashed")] if self.aside else [],
-                *([[], [], []] if self.lost else box), [cells(0, "-- INSERT -- auto mode on")]]
+                *([[], [], []] if copy in self.lost.split() else box), [cells(0, "-- INSERT -- auto mode on")]]
 
     def __call__(self, command, *args):
         if command == "panes":
@@ -50,11 +51,11 @@ class Terminal:
                 "session_id": "pty-s", "lifecycle": "alive", "activity": "idle", "session_epoch": 3, "session_revision": 11,
                 "attention": {"kind": "none", "attention_id": None}}}]}
         if command == "read":
-            texts = [" ".join(cell[2] for cell in row) for row in self.rows()]
+            texts = [" ".join(cell[2] for cell in row) for row in self.rows("read")]
             return {"sessionId": "pty-s", "lines": [text for text in texts if text]}
         if command == "screen":
             col, row = self.elsewhere or (2 + len(self.draft), 4)
-            return {"sessionId": "pty-s", "cols": 80, "rows": len(self.rows()), "lines": self.rows(),
+            return {"sessionId": "pty-s", "cols": 80, "rows": len(self.rows()), "lines": self.rows("screen"),
                     "cursor": {"col": col, "row": row, "visible": self.long or not (self.own_cursor or self.elsewhere or self.page)}}
         assert command == "send" and args[:2] == ("--session", "pty-s"), (command, args)
         assert args[-2:] == ("--expect-input-revision", str(self.revision))
@@ -62,7 +63,7 @@ class Terminal:
         self.revision += 1 if text in {STASH, REDRAW} else 2  # mycmux counts a message and its Enter
         if text == REDRAW:
             self.redraws += 1
-            self.lost = False
+            self.lost = ""
             return 0, {"queuedBytes": 1, "unverified": True}
         if text == STASH:
             self.stashes += 1
@@ -139,9 +140,16 @@ def test_no_key_is_pressed_on_a_page_that_takes_the_place_of_the_input_line(serv
 
 @pytest.mark.parametrize("own_cursor", [False, True])
 def test_an_input_line_missing_from_the_copy_of_the_screen_is_painted_again(serve, own_cursor):
-    terminal = Terminal(lost=True, own_cursor=own_cursor)
+    terminal = Terminal(lost="read screen", own_cursor=own_cursor)
     assert serve(terminal).submit("claude-s", "from the phone")["result"] == "delivered"
     assert (terminal.messages, terminal.redraws) == (["from the phone"], 1)
+
+
+@pytest.mark.parametrize("focus", [True, False])
+def test_a_line_missing_from_one_copy_only_is_painted_again_with_a_guess_in_it(serve, focus):
+    terminal = Terminal(suggestion="a guess of what comes next", lost="read", own_cursor=True, focus=focus)
+    assert serve(terminal).submit("claude-s", "from the phone")["result"] == "delivered"
+    assert (terminal.messages, terminal.redraws, terminal.stashes) == (["from the phone"], 1, 0)
 
 
 @pytest.mark.parametrize("said,runs", [

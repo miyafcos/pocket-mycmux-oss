@@ -929,10 +929,17 @@ class DeskView:
             tabs = self.api._unambiguous_tabs([tab for pane in panes for tab in self.api._tab_rows(pane)])
             counts = {key: 0 for key in ("working", "waiting", "done")}
             for tab in tabs:
-                if _no_screen(self.api, {**tab, "terminalSessionId": tab.get("sessionId")}) is None:
-                    state = feed[1].get(tab.get("sessionId"), {}).get("ui_state") if feed[0] else None
-                    if isinstance(state, str) and state in counts:
-                        counts[state] += 1
+                status = feed[1].get(tab.get("sessionId"), {}) if feed[0] else {}
+                seat = self.api._seat_of(status)
+                # A seat is counted as its row shows it, screen or not: an unopened tab can wait too.
+                if seat and str(tab.get("type") or "terminal").lower() == "terminal":
+                    state = self.api._seat_ui_state(seat)
+                elif _no_screen(self.api, {**tab, "terminalSessionId": tab.get("sessionId")}) is None:
+                    state = status.get("ui_state")
+                else:
+                    state = None
+                if isinstance(state, str) and state in counts:
+                    counts[state] += 1
             summary = {"id": ws_id, "name": workspace.get("name") or ws_id,
                        "windowLabel": _text(workspace.get("windowLabel")), "pcActive": ws_id == active,
                        **counts, "tabs": len(tabs)}
@@ -942,14 +949,21 @@ class DeskView:
             payload["workspaces"].append(summary)
         return payload, bridge
 
-    @staticmethod
-    def _apply_feed(tab: dict, feed: tuple, *, advance_output: bool = False) -> None:
+    def _apply_feed(self, tab: dict, feed: tuple, *, advance_output: bool = False) -> None:
         status = feed[1].get(tab.get("terminalSessionId"), {})
-        state = status.get("ui_state") if feed[0] else None
+        seat = self.api._seat_of(status) if feed[0] else None
+        state = self.api._seat_ui_state(seat) if seat else status.get("ui_state") if feed[0] else None
+        if seat:
+            tab["seat"] = seat
+        else:
+            tab.pop("seat", None)
         observed = (isinstance(state, str) and state in {"working", "waiting", "done", "idle"}
                     and str(tab.get("type") or "terminal").lower() == "terminal"
-                    and tab.get("lifecycle") != "declared")
+                    # mycmux decides unopened tabs too; this server's own reading does not.
+                    and (seat is not None or tab.get("lifecycle") != "declared"))
         tab.update(uiState=state if observed else None, agentStatusStale=not observed)
+        if seat:
+            tab.update(self.api._seat_observation(state))
         for key in ("activity", "attention", "health"):
             value = status.get(key)
             if key == "attention" and isinstance(value, dict):

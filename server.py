@@ -2640,6 +2640,9 @@ class SocketBridge:
         self.workspace_errors: list[dict[str, Any]] = []
         self._layout_api = None
         self._layout_api_at = 0.0
+        self._commands: list[Any] = []
+        self._commands_at = float("-inf")
+        self._commands_of: tuple[Any, Any] | None = None
 
     def __call__(self, *args: str) -> Any:
         command = args[0] if args else ""
@@ -2756,6 +2759,25 @@ class SocketBridge:
                     {**ws, "api": ws.get("api") or api} for ws in _workspace_rows(tree)]}
         return tree
 
+    def tell(self, command: str, payload: dict[str, Any]) -> bool:
+        """A mark made on the phone. False: it did not arrive and is worth another try. mycmux up to 0.91.4
+        does not list the command and gets none."""
+        meta = self.feed.snapshot()[2]
+        connection = (meta.get("server_epoch"), meta.get("connected_since"))
+        try:
+            # Another connection may be another mycmux, with other commands.
+            if connection != self._commands_of or time.monotonic() - self._commands_at >= 45:
+                version = self.client.request("system.version", {})
+                listed = version.get("commands") if isinstance(version, dict) else None
+                self._commands = listed if isinstance(listed, list) else []
+                self._commands_at, self._commands_of = time.monotonic(), connection
+            if command in self._commands:
+                self.client.request(command, payload)
+        except MycmuxError:
+            self._commands_at = float("-inf")
+            return False
+        return True
+
     def health(self) -> dict[str, Any]:
         connected, _, meta = self.feed.snapshot()
         return {"connected": connected, "seq": meta["seq"],
@@ -2824,13 +2846,77 @@ def _claude_codex_state(tab: dict[str, Any]) -> str | None:
     return {"ended": "idle", "asking": "waiting"}.get(_claude_codex_turn(tab).get("turn"))
 
 
+#: Seat kinds this build reads. "unknown" and later ones say nothing about sending.
+_SEAT_KINDS = frozenset({"working", "background", "needs_answer", "error", "cut", "limit",
+                         "ended", "idle", "stopped"})
+
+
+def _seat_of(status: Any) -> dict[str, Any] | None:
+    """The one state mycmux decided for a tab. None before mycmux 0.91.5."""
+    seat = status.get("seat") if isinstance(status, dict) else None
+    return seat if isinstance(seat, dict) and isinstance(seat.get("kind"), str) else None
+
+
+def _seat_ui_state(seat: dict[str, Any]) -> str | None:
+    """The seat in the words of an app without seats. "waiting" and "done" are its action
+    list and icon number: only what needs the user, or was not read, goes there."""
+    kind = seat["kind"]
+    if seat.get("dormant") is True or seat.get("done_marked") is True:
+        return "idle"
+    if seat.get("needs_you") is True:
+        return "done" if kind in {"error", "cut", "limit"} else "waiting"
+    if kind in {"working", "background"}:
+        return "working"
+    if kind == "ended":
+        return "done" if seat.get("review") is True else "idle"
+    return "idle" if kind in _SEAT_KINDS else None
+
+
+def _seated(tab: dict[str, Any], seat: dict[str, Any]) -> dict[str, Any]:
+    """The tab as its seat has it. No other judgement of this server applies to it."""
+    state = _seat_ui_state(seat)
+    return {**tab, "seat": seat, **_seat_observation(state), "agentStatus": state, "processStatus": None}
+
+
+def _seat_observation(state: str | None) -> dict[str, Any]:
+    """A seat nobody could read says "idle" beside the unobserved marks: an app without seats reads the
+    record again when uiState is empty, and then asks for an answer mycmux never saw."""
+    return {"uiState": state or "idle", "agentStatusStale": state is None, "screenObserved": state is not None}
+
+
+def _asks_beside_reply(seat: dict[str, Any]) -> bool:
+    """Codex asks and goes on working; its input line takes text."""
+    ask = seat.get("ask")
+    return seat["kind"] == "needs_answer" and isinstance(ask, dict) and ask.get("blocking") is False
+
+
+def _seat_blocks_send(entry: Any) -> bool | None:
+    """Whether the seat says text must not be typed now. None: no seat, or one that
+    cannot tell, so attention decides as before."""
+    seat = _seat_of(entry)
+    if seat is None or seat["kind"] not in _SEAT_KINDS:
+        return None
+    return seat["kind"] == "needs_answer" and not _asks_beside_reply(seat)
+
+
+def _seat_activity(activity: dict[str, Any], seat: dict[str, Any] | None) -> dict[str, Any]:
+    """The work line of a talk follows the seat, so the two never say different things."""
+    if seat is None or seat["kind"] not in _SEAT_KINDS:
+        return activity
+    return {**activity, "state": "working" if seat.get("turn_active") is True else "idle"}
+
+
 def _feed_tab(tab: Any, sessions: dict[str, Any] | None) -> Any:
     if (not isinstance(tab, dict) or sessions is None or
-            _status_value(tab.get("type") or "terminal") != "terminal" or
-            tab.get("lifecycle") == "declared"):
+            _status_value(tab.get("type") or "terminal") != "terminal"):
         return tab
     session_id = tab.get("sessionId")
     status = sessions.get(session_id, {}) if isinstance(session_id, str) else {}
+    seat = _seat_of(status)
+    if seat is not None:
+        return _seated(tab, seat)
+    if tab.get("lifecycle") == "declared":
+        return tab
     state = status.get("ui_state")
     if state == "working":
         state = _claude_codex_state(tab) or state
@@ -4698,6 +4784,19 @@ def _codex_turn_over(state: dict[str, Any], tab: dict[str, Any]) -> bool:
         and state["startedAt"] * 1000 < started)
 
 
+def _codex_free(state: dict[str, Any], tab: dict[str, Any], snapshot: Any, *, for_text: bool) -> bool:
+    """Whether Codex can be written to as far as its turn goes: the record says the turn is over, or the seat
+    (mycmux 0.91.5) does where the record has no end of it. Text also goes in beside a question that does not
+    stop the reply; a command such as /model does not."""
+    seat = _seat_of(snapshot["sessions"][0])
+    if seat is not None:
+        if for_text and _asks_beside_reply(seat):
+            return True
+        if seat["kind"] in {"error", "cut", "limit"} and seat.get("turn_active") is False:
+            return True
+    return _codex_turn_over(state, tab)
+
+
 def _screen_cursor(session_id: str, bridge: Callable[..., Any]) -> tuple[int, int] | None:
     """The column of the terminal's cursor, -1 while it is hidden, and how many rows are under it.
     None when that cannot be told, as in a pane somebody scrolled up."""
@@ -4843,12 +4942,55 @@ def _refresh_agy_wait(tab, bridge, launch_kinds):
     return _agy_binding(current, bridge), _agy_screen_view(current, bridge, check_draft=True)
 
 
+#: A talk that could not tell mycmux it is on screen tries again for this long.
+TALK_OPENED_SECONDS = 7.0
+#: A talk shown as its terminal screen reads again within this; a read ahead of time does not.
+TALK_SCREEN_REREAD_SECONDS = 5.0
+
+
+def _seat_news(seat: dict[str, Any] | None) -> dict[str, Any] | None:
+    """The seat without checked_at: mycmux publishes no change for that alone."""
+    return None if seat is None else {key: value for key, value in seat.items() if key != "checked_at"}
+
+
+def _seat_unread(seat: dict[str, Any] | None) -> bool:
+    return seat is not None and (seat.get("review") is True or seat.get("unread") is True)
+
+
+def _tell_opened(bridge: Callable[..., Any], terminal: str) -> bool:
+    source = _socket_source(bridge)
+    return source is None or source.tell("session.opened", {"session_ids": [terminal]})
+
+
+def talk_seat_watch(
+    session_id: str, listing: Callable[[], Any], bridge: Callable[..., Any],
+    launch_kinds: dict[str, str] | None,
+) -> tuple[str | None, Callable[[], dict[str, Any] | None]]:
+    """The terminal behind a talk and a cheap look at its seat (see _seat_news).
+    (None, ...) when there is no feed."""
+    source = _socket_source(bridge)
+    terminal = None
+    if source is not None:
+        rows = listing()
+        tab = _matching_tab(rows, session_id) or resolve_terminal_talk_tab(session_id, rows, launch_kinds)
+        terminal = tab.get("sessionId") if tab is not None else None
+
+    def read() -> dict[str, Any] | None:
+        if terminal is None:
+            return None
+        connected, sessions, _ = source.feed.snapshot()
+        return _seat_news(_seat_of(sessions.get(terminal))) if connected else None
+
+    return terminal, read
+
+
 def wait_for_transcript(
     session_id: str,
     cursor: int | None = None,
     timeout: float = TALK_WAIT_DEFAULT_TIMEOUT,
     source: dict[str, Any] | None = None,
     activity_reader: Callable[[], dict[str, Any]] | None = None,
+    seat_changed: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """Read once, then reopen only when the log's size or mtime changes.
 
@@ -4909,7 +5051,8 @@ def wait_for_transcript(
                 activity_changed = previous_activity is not None and current_activity != previous_activity
                 previous_activity = current_activity
         remaining = deadline - time.monotonic()
-        if response["changed"] or activity_changed or remaining <= 0:
+        if (response["changed"] or activity_changed or remaining <= 0
+                or seat_changed is not None and seat_changed()):
             # The status is a second read of the same log, and it is the last
             # thing a finished wait does. A failure there used to throw away a
             # wait that had already succeeded and answer 500 instead
@@ -4940,6 +5083,7 @@ def talk_pane_state(tab: dict[str, Any]) -> dict[str, Any]:
         "canSend": True,
         "screenObserved": tab.get("screenObserved") if "screenObserved" in tab else None,
         "agentStatusStale": tab.get("agentStatusStale") if "agentStatusStale" in tab else None,
+        **({"seat": tab["seat"]} if "seat" in tab else {}),
     }
 
 
@@ -8987,7 +9131,8 @@ def _addressable_tab(tab: dict[str, Any]) -> bool:
 
 
 def _observation_fields(tab: dict[str, Any]) -> dict[str, Any]:
-    fields = {key: tab[key] for key in ("agentStatusStale", "screenObserved", "uiState") if key in tab}
+    fields = {key: tab[key] for key in ("agentStatusStale", "screenObserved", "uiState", "seat")
+              if key in tab}
     if "display_name" in tab:
         # The phone names a seat by display_name, so send the name the PC shows:
         # a user-set label beats mycmux's automatic name, which a rename keeps.
@@ -9048,6 +9193,12 @@ def _workspace_tab_rows(
             agy_fields = {**_agy_tab_fields(observed), **binding.fields()}
             if include_list_metadata:
                 agy_fields.update(_agy_metadata_fields(binding, observed))
+        # A tab the PC has not opened is not a stopped one while it waits for the user: an app without
+        # seats drops a row with that reason from its action list. linkable stays false.
+        waits = (_seat_of(tab) or {}).get("needs_you") is True
+        stopped_reason = tab.get("processStatusReason")
+        if waits and tab.get("lifecycle") == "declared":
+            stopped_reason = None
         rows.append({
             "tabId": tab.get("id"), "paneId": tab["paneId"], "paneIndex": tab["paneIndex"],
             "desktopIndex": index, "type": tab_type,
@@ -9062,7 +9213,7 @@ def _workspace_tab_rows(
                if include_list_metadata else {}),
             # A tab whose PTY is gone is stopped in the list, whatever its last
             # agent or feed state said (a finished turn now reads as idle).
-            "status": ("stopped" if tab.get("processStatusReason") == "no_live_pty_session"
+            "status": ("stopped" if tab.get("processStatusReason") == "no_live_pty_session" and not waits
                        else _tab_status(tab)), "agent": agent,
             **({"agentSessionId": _codex_session_id(tab)}
                if agent == "codex" and _codex_session_id(tab) is not None else {}),
@@ -9072,10 +9223,13 @@ def _workspace_tab_rows(
             "duplicateId": tab["duplicateId"], "linkable": bool(linkable),
             "canSend": bool(linkable and agent in TALK_AGENTS),
             "claudeSessionId": tab.get("claudeSessionId"), "terminalSessionId": tab.get("sessionId"),
-            "processStatusReason": tab.get("processStatusReason"),
+            "processStatusReason": stopped_reason,
             "lastOutputAt": tab.get("lastOutputAt"), **_observation_fields(tab),
             **agy_fields,
         })
+        if agent == "agy" and "seat" in tab and tab.get("processStatusReason") != "no_live_pty_session":
+            # The screen keeps saying what can be done; the words are the seat's.
+            rows[-1].update(status=_tab_status(tab), **_observation_fields(tab))
     return rows
 
 
@@ -9845,6 +9999,13 @@ def _tab_close_state(tab: dict[str, Any]) -> str:
     """The v1.1 confirmation state, after applying the overview observation."""
     if tab.get("processStatusReason") == "no_live_pty_session":
         return "stopped"
+    seat = _seat_of(tab)
+    if seat is not None:
+        if _seat_ui_state(seat) is None:
+            return "unknown"
+        work = seat.get("work")
+        if isinstance(work, dict) and work.get("count") != 0:
+            return "working"  # a failed reply can leave work running beside it
     state = tab.get("uiState")
     if state in ("working", "waiting", "done", "idle"):
         return state
@@ -11225,7 +11386,19 @@ def _claude_screen_prompt_is_empty(lines: list[str]) -> bool:
     return False
 
 
-def claude_screen_seat_state(payload: Any, expected_session_id: str) -> str:
+def _claude_question_on_screen(payload: dict[str, Any], *, takes_text: bool = False) -> bool:
+    """Whether a question stands on the screen. Where the seat takes text (mycmux 0.91.5 says so), what is
+    above the input box is history: a closed menu leaves its "Esc to cancel" there."""
+    lines = payload["lines"]
+    if takes_text:
+        frame = _claude_current_composer_frame(payload)
+        if frame is not None and not any(
+                picker_screen.CLAUDE_CHOICE_CURSOR_RE.match(line) for line in lines[frame[0]:]):
+            lines = lines[frame[0]:]
+    return bool(CLAUDE_QUESTION_SCREEN_RE.search("\n".join(lines)))
+
+
+def claude_screen_seat_state(payload: Any, expected_session_id: str, *, takes_text: bool = False) -> str:
     """idle, working or blocked, from the screen alone.
 
     Working is claimed only when the busy marker is on screen together with
@@ -11239,7 +11412,7 @@ def claude_screen_seat_state(payload: Any, expected_session_id: str) -> str:
     if not isinstance(lines, list) or not all(isinstance(line, str) for line in lines):
         return "blocked"
     joined = "\n".join(lines)
-    if CLAUDE_QUESTION_SCREEN_RE.search(joined):
+    if _claude_question_on_screen(payload, takes_text=takes_text):
         return "blocked"
     if claude_screen_is_idle(payload, expected_session_id):
         return "idle"
@@ -11290,14 +11463,20 @@ def seat_state(
         raise BridgeError("sessionStateUnavailable")
     attention = view.get("attention")
     attention_kind = attention.get("kind") if isinstance(attention, dict) else None
-    attention_open = (
+    blocks = _seat_blocks_send(entry)
+    attention_open = blocks if blocks is not None else (
         attention_kind in BLOCKING_ATTENTION_KINDS
         or (attention_kind not in {None, "none", "done"})
         or entry.get("ui_state") == "waiting"
     )
     activity = normalize_status(view.get("activity"), None)
+    seat = _seat_of(entry) if blocks is not None else None
     if view.get("lifecycle") != "alive" or attention_open:
         state = "blocked"
+    elif seat is not None and seat["kind"] != "stopped":
+        # mycmux says whether a reply runs; its older activity may not know. With only background work
+        # left, what works on an ended reply works here too.
+        state = "working" if seat.get("turn_active") is True else "idle"
     elif activity in {"idle", "working"}:
         state = activity
     else:
@@ -11337,11 +11516,12 @@ def seat_state(
             )
         except BridgeError:
             return answer("blocked", expectation_args, "statusUnreadable")
-        state = claude_screen_seat_state(screen, terminal_session_id)
+        state = claude_screen_seat_state(screen, terminal_session_id, takes_text=blocks is False)
         if state == "blocked":
             lines = screen.get("lines") if isinstance(screen, dict) else None
             if isinstance(lines, list) and all(isinstance(line, str) for line in lines):
-                reason = "questionOpen" if CLAUDE_QUESTION_SCREEN_RE.search("\n".join(lines)) else "statusUnreadable"
+                reason = ("questionOpen" if _claude_question_on_screen(screen, takes_text=blocks is False)
+                          else "statusUnreadable")
             else:
                 reason = "statusUnreadable"
     return answer(state, expectation_args, reason if state == "blocked" else None)
@@ -11486,6 +11666,8 @@ def _idle_attention_answer(
     view = entry.get("view")
     if not isinstance(view, dict) or view.get("lifecycle") != "alive":
         return False
+    if _seat_blocks_send(entry):
+        return False  # the question is open, whether or not its choices are drawn yet
     attention = view.get("attention")
     if (not isinstance(attention, dict) or attention.get("kind") not in {"input", "approval"}
             or not isinstance(attention.get("attention_id"), str)
@@ -11530,7 +11712,8 @@ def reservation_delivery_gate(
         screen = read_claude_input_screen(tab, bridge)
         if _idle_attention_answer(tab, bridge, status, screen):
             return True, expectations, screen, None, True
-    if kind not in {None, "none", "done"} or entry.get("ui_state") == "waiting":
+    blocks = _seat_blocks_send(entry)
+    if blocks if blocks is not None else kind not in {None, "none", "done"} or entry.get("ui_state") == "waiting":
         return False, expectations, None, "questionOpen", False
     if state not in {"idle", "working"}:
         return False, expectations, None, reason or "statusUnreadable", False
@@ -11539,7 +11722,7 @@ def reservation_delivery_gate(
         _guard_selection(tab, bridge, screen)
     except SelectionError:
         return False, expectations, screen, "questionOpen", False
-    if CLAUDE_QUESTION_SCREEN_RE.search("\n".join(screen["lines"])):
+    if _claude_question_on_screen(screen, takes_text=blocks is False):
         return False, expectations, screen, "questionOpen", False
     line = _claude_input_line(screen)
     if line is None:
@@ -11786,6 +11969,7 @@ def _prepare_attention_enter(
         if (not required.issubset(current) or type(revision) is not int
                 or any(current[flag] != original[flag] for flag in
                        ("--expect-epoch", "--expect-attention-id", "--expect-revision"))
+                or _seat_blocks_send(status["sessions"][0])
                 or revision < original_revision or revision > original_revision + 1):
             return None, "sent text remains in the input prompt"
         if time.monotonic() >= deadline:
@@ -13110,7 +13294,7 @@ class ReservationService:
         except (OSError, sqlite3.Error) as exc:
             raise ReservationError(503, "stateWriteFailed") from exc
 
-    def _terminal_ready(self, tab, launch_kinds_by_tab):
+    def _terminal_ready(self, tab, launch_kinds_by_tab, *, for_text=True):
         """The Codex seat as it is now, and whether a message can be written to it at once.
 
         What was read goes along: _codexBaseline, its record; _codexScreen; _codexGuard, the conditions of the
@@ -13149,7 +13333,9 @@ class ReservationService:
         if closed == "seatNotRunning" or (wanted and not name):
             # Whatever runs there has to name that conversation again before it gets anything.
             return wait("seatNotRunning")
-        if state is not None and not _codex_turn_over(state, current):
+        if _seat_blocks_send(snapshot["sessions"][0]):
+            return wait("questionOpen")
+        if state is not None and not _codex_free(state, current, snapshot, for_text=for_text):
             return wait("seatWorking")
         if closed or len(current["_codexGuard"]) != 8:
             return wait(closed or "statusUnreadable")
@@ -13164,7 +13350,14 @@ class ReservationService:
             return wait("seatWorking")  # between two conversations: the next look tells which
         if name:
             state = current["_codexBaseline"] = codex_rollout_state(name)
-            if state is None or not _codex_turn_over(state, latest):
+            if _seat_of(snapshot["sessions"][0]) is not None:  # no extra read of an older mycmux
+                try:
+                    snapshot, _ = _selection_expectations(latest, self.bridge)  # the seat as it is by now
+                except SelectionError:
+                    return wait("seatNotRunning")
+                if _seat_blocks_send(snapshot["sessions"][0]):
+                    return wait("questionOpen")
+            if state is None or not _codex_free(state, latest, snapshot, for_text=for_text):
                 return wait("seatWorking")
         return current, True
 
@@ -13761,6 +13954,7 @@ def get_overview(
     tab_bridge = bridge
     bridge = _listing_bridge(bridge)
     workspace_payload = bridge("workspaces")
+    read_at = _health_timestamp()
     workspaces = []
     for workspace in _workspace_rows(workspace_payload):
         workspace_id = workspace.get("id")
@@ -13828,6 +14022,7 @@ def get_overview(
         "activeWorkspaceId": active_workspace_id,
         "mailUnreplied": mail_unreplied_count(),
         "generatedAt": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "mycmuxReadAt": read_at,
     }
 
 
@@ -13859,10 +14054,26 @@ def lines_payload(bridge: Callable[..., Any] = cached_bridge) -> dict[str, Any]:
 #: Keys that change on every call without the content changing. Left out of
 #: the tag so a screen that has what the server has is told so with a 304.
 ETAG_VOLATILE_KEYS = frozenset({"generatedAt"})
+#: A list mycmux has not confirmed for this long is old news.
+LIST_STALE_SECONDS = 30.0
+
+
+def mark_stale_list(overview: dict[str, Any], now: float) -> None:
+    """Read what an old list says of work as unobserved. A row that waits for the user keeps what was
+    last confirmed: an app without seats drops an unobserved one from its action list. mycmuxReadAt says
+    how old the list is."""
+    read_at = _parse_timestamp(overview.get("mycmuxReadAt"))
+    if read_at is not None and now - read_at > LIST_STALE_SECONDS:
+        for tab in seat_activity.all_tabs(overview):
+            if tab.get("uiState") not in {"waiting", "done"}:
+                tab.update(agentStatusStale=True, screenObserved=False)
 
 
 def payload_etag(payload: dict[str, Any]) -> str:
     stable = {key: value for key, value in payload.items() if key not in ETAG_VOLATILE_KEYS}
+    if isinstance(stable.get("mycmuxReadAt"), str):
+        # To 10 s, so that a 304 never leaves the app with a time much older than the last read.
+        stable["mycmuxReadAt"] = stable["mycmuxReadAt"][:18]
     digest = hashlib.sha256(
         json.dumps(stable, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
@@ -14235,7 +14446,7 @@ class SeatSpecService:
 
     def _codex(self, tab, target, effort, models, launch_kinds) -> None:
         try:
-            current, ready = self.reservations._terminal_ready(tab, launch_kinds)
+            current, ready = self.reservations._terminal_ready(tab, launch_kinds, for_text=False)
         except BridgeError as exc:
             if exc.code == "codexRolloutUnavailable":
                 raise SelectionError("termNotReady") from exc
@@ -14243,8 +14454,8 @@ class SeatSpecService:
         if not current.get("_codexEnded"):
             _guard_selection(current, self.bridge, read_claude_input_screen(current, self.bridge), agent="codex")
         if not ready:
-            raise SelectionError({"seatNotRunning": "seatNotRunning", "seatBusy": "textRemains"}.get(
-                current["_codexWait"], "termNotReady"))
+            raise SelectionError({"seatNotRunning": "seatNotRunning", "seatBusy": "textRemains",
+                                  "questionOpen": "selectionOpen"}.get(current["_codexWait"], "termNotReady"))
         session_id, console = current["sessionId"], _SeatConsole(current, self.bridge)
         seat_switch.switch_codex(console, target["shown"], effort, lambda lines: codex_input_closed(
             {"sessionId": session_id, "lines": lines}, session_id, _screen_cursor(session_id, self.bridge)) is None)
@@ -14283,7 +14494,8 @@ class SeatSpecService:
             if claude_composer_holds_draft(screen):
                 raise SelectionError("textRemains")
             # mycmux has no hook in claude-codex and calls it working for good; its transcript knows.
-            if state == "working" and _claude_codex_state(tab) == "idle" and not picker_screen.is_working(screen["lines"]):
+            if (state == "working" and "seat" not in _talk_observation(tab, self.bridge)
+                    and _claude_codex_state(tab) == "idle" and not picker_screen.is_working(screen["lines"])):
                 state = "idle"
             if state != "idle":
                 raise SelectionError("selectionOpen" if reason == "questionOpen" else "termNotReady")
@@ -14461,6 +14673,12 @@ class PocketHTTPServer(ThreadingHTTPServer):
         self._listing_guard = threading.Lock()
         self._listing_cache: tuple[float, Any] | None = None
         self._listing_generation = 0
+        #: (phone, talk) -> the seat it was last given, to wake its next wait if it has moved on.
+        self.talk_seats: dict[tuple[str, str], dict[str, Any]] = {}
+        #: (phone, talk) -> when it last read an unread talk as a terminal screen.
+        self.talk_screen_reads: dict[tuple[str, str], float] = {}
+        #: When the list was last read from mycmux, for what is pushed from the status feed.
+        self._mycmux_read_at = float("-inf")
         self._pad_slots = threading.BoundedSemaphore(PAD_MAX_SOCKETS)
         self.pad = pad
         if self.pad is None and pad_enabled:
@@ -14519,6 +14737,7 @@ class PocketHTTPServer(ThreadingHTTPServer):
             snapshot=self.push_snapshot,
             metadata=self.push_metadata,
             selection=self.push_selection,
+            readable=self.push_readable,
         )
         try:
             self.push.start()
@@ -14545,6 +14764,10 @@ class PocketHTTPServer(ThreadingHTTPServer):
             } for tab in tabs if isinstance(tab.get("sessionId"), str)}
             return dict(self._push_metadata_cache)
 
+    def push_readable(self) -> bool:
+        """The feed can stay connected, and silent, long after mycmux stopped answering."""
+        return time.monotonic() - self._mycmux_read_at <= LIST_STALE_SECONDS
+
     def push_snapshot(self):
         if self.socket_bridge is None:
             return False, {}, None
@@ -14555,6 +14778,7 @@ class PocketHTTPServer(ThreadingHTTPServer):
             listing = self.recent_listing()
         except BridgeError:
             return connected, views, generation
+        self._mycmux_read_at = time.monotonic()
         kinds = self.launcher.launch_kinds_by_tab()
         for tab in _all_tabs(listing):
             agent = tab_agent(tab, kinds)
@@ -14565,6 +14789,8 @@ class PocketHTTPServer(ThreadingHTTPServer):
             if not isinstance(view, dict) or view.get("lifecycle") != "alive":
                 continue
             if agent == "claude":
+                if _seat_of(view) is not None:
+                    continue
                 # mycmux names a question of Claude Code itself, and none of claude-codex's.
                 turn = _claude_codex_turn(tab)
                 if turn.get("turn") == "asking":
@@ -15001,6 +15227,35 @@ class PocketHandler(BaseHTTPRequestHandler):
                 self.headers.get("X-Forwarded-For", ""),
             )
         return True
+
+    def _talk_phone(self) -> str:
+        return self.headers.get("X-Pocket-Device") or "|".join(
+            (self.client_address[0], self.headers.get("User-Agent", "")))
+
+    def _give_seat(self, session_id: str, seat: dict[str, Any] | None) -> None:
+        key = (self._talk_phone(), session_id)
+        if seat is None:
+            self.server.talk_seats.pop(key, None)  # a mycmux without seats came back
+        else:
+            self.server.talk_seats[key] = seat
+
+    def _screen_shown(self, session_id: str, terminal: Any, seat: dict[str, Any] | None) -> None:
+        """A talk shown as its terminal screen never waits; it reads again and again. A read ahead of time
+        is one read, so the second one soon after the first says that the talk is on screen. Only the app
+        names itself; the mirror copy's reads do not."""
+        if seat is None:
+            return
+        phone = self.headers.get("X-Pocket-Device")
+        if not phone:
+            return
+        if not _seat_unread(seat):
+            self.server.talk_screen_reads.pop((phone, session_id), None)
+            return
+        now = time.monotonic()
+        last = self.server.talk_screen_reads.get((phone, session_id))
+        self.server.talk_screen_reads[(phone, session_id)] = now
+        if last is not None and now - last <= TALK_SCREEN_REREAD_SECONDS:
+            _tell_opened(self.server.bridge, terminal)  # one that fails goes again with the next read
 
     @_access_logged
     def do_GET(self) -> None:
@@ -16274,11 +16529,42 @@ class PocketHandler(BaseHTTPRequestHandler):
                 _unknown_activity() if source is not None and source["agent"] in TERMINAL_TALK_AGENTS
                 else transcript_activity(session_id, now=datetime.now(timezone.utc))
             )
+            try:
+                terminal, read_seat = talk_seat_watch(
+                    session_id, self.server.recent_listing, self.server.bridge, launch_kinds)
+            except BridgeError:
+                terminal, read_seat = None, lambda: None
+            shown = read_seat()
+            # Against the seat this phone was last given, so a change between two waits is not lost.
+            given = self.server.talk_seats.get((self._talk_phone(), session_id), shown)
+            untold, tell_until = True, time.monotonic() + TALK_OPENED_SECONDS
+
+            def mark_opened(seat: dict[str, Any] | None) -> None:
+                # A wait is only asked by a talk that is on screen; the same GET also fills the cache.
+                nonlocal untold
+                if untold and _seat_unread(seat) and time.monotonic() <= tell_until:
+                    untold = not _tell_opened(self.server.bridge, terminal)
+
+            def moved_on() -> bool:
+                seat = read_seat()
+                mark_opened(seat)
+                return seat != given
+
+            mark_opened(shown)
             response = wait_for_transcript(
                 session_id, cursor, timeout, source=source, activity_reader=activity_reader,
+                seat_changed=None if terminal is None else moved_on,
             )
             if "activity" not in response:
                 response["activity"] = activity_reader()
+            latest = read_seat()
+            self._give_seat(session_id, latest)
+            if latest is not None:
+                response["activity"] = _seat_activity(response["activity"], latest)
+                if "pane" in response:  # agy builds its own pane from the screen
+                    observed = _seated({}, latest)
+                    response["pane"].update(status=_tab_status(observed),
+                                            **_observation_fields(observed))
             # The seat's state rides on the answer so the phone need not ask
             # for the whole snapshot again. One listing, after the wait.
             if response.get("agent") != "agy":
@@ -16455,6 +16741,7 @@ class PocketHandler(BaseHTTPRequestHandler):
                     else 0
                 )
                 overview["padEnabled"] = getattr(self.server, "pad", None) is not None
+                mark_stale_list(overview, time.time())
                 # Mail and research depend on Windows-only helpers. The client
                 # hides them rather than offering a row that always fails.
                 overview["features"] = features
@@ -16772,6 +17059,12 @@ class PocketHandler(BaseHTTPRequestHandler):
                     "canSend": True,
                     **agy_fields,
                 }
+                seat = _seat_of(observed_tab)
+                if seat is not None:
+                    response.update(status=_tab_status(observed_tab), **_observation_fields(observed_tab))
+                    response["activity"] = _seat_activity(response["activity"], seat)
+                if seat is not None and limit > 1:  # one line is a look at the input box, which repaints nothing
+                    self._give_seat(session_id, _seat_news(seat))
                 if response["appKind"] in SPEC_SWITCH_KINDS:
                     # GET and POST /talk/{id}/spec answer for this seat. The phone switches a
                     # Claude Code seat with /model and /effort, as it did before this existed.
@@ -16823,6 +17116,8 @@ class PocketHandler(BaseHTTPRequestHandler):
                             **terminal,
                         }
                     )
+                    if limit > 1:
+                        self._screen_shown(session_id, tab.get("sessionId"), seat)
                     footer = self.server.seat_spec.codex_screen_status(terminal["lines"]) if agent == "codex" else None
                     if footer:
                         response["sessionStatus"] = footer
@@ -16843,7 +17138,7 @@ class PocketHandler(BaseHTTPRequestHandler):
                             transcript_session_status(session_id, since=_run_started(tab, response["appKind"])))
                     if after is not None:
                         response["hasMore"] = bool(page.get("hasMore"))
-                if agent == "codex" and response.get("status") in {"working", "unobserved"}:
+                if seat is None and agent == "codex" and response.get("status") in {"working", "unobserved"}:
                     # mycmux calls a Codex seat working whenever codex is the
                     # foreground process, so an idle seat read "Codex is thinking".
                     # The rollout's turn records, or the empty prompt on a
@@ -16854,7 +17149,7 @@ class PocketHandler(BaseHTTPRequestHandler):
                              and codex_screen_is_ready(response.get("lines")))
                     if ready:
                         response.update(status="idle", uiState="idle")
-                if (agent == "claude" and response.get("source") == "terminal"
+                if (seat is None and agent == "claude" and response.get("source") == "terminal"
                         and response.get("status") in {"working", "unobserved"}):
                     # Before its first turn a Claude seat has no transcript and no
                     # Stop hook has told mycmux it is idle, so mycmux calls the

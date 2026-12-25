@@ -1,0 +1,1081 @@
+{
+  "about": "Every kind of Seat with its words, heading and count. Read by the Rust tests, the window's tests and the phone server. Texts assume Asia/Tokyo.",
+  "now": 1798000000000,
+  "cases": [
+    {
+      "name": "working",
+      "seat": {
+        "v": 1,
+        "kind": "working",
+        "since": 1797999820000,
+        "turn_active": true,
+        "turn_started_at": 1797999820000,
+        "turn_ended_at": null,
+        "work": {
+          "count": 0,
+          "shown": 0,
+          "kinds": []
+        },
+        "ask": null,
+        "error_reason": null,
+        "resume_at": null,
+        "scheduled": false,
+        "reset_at": null,
+        "limit_reset": false,
+        "unread": false,
+        "review": false,
+        "child": false,
+        "child_tabs": 0,
+        "done_marked": false,
+        "dormant": false,
+        "needs_you": false,
+        "basis": "transcript",
+        "checked_at": 1798000000000
+      },
+      "text": "作業中 · 3分",
+      "section": "running",
+      "counted": false
+    },
+    {
+      "name": "background",
+      "seat": {
+        "v": 1,
+        "kind": "background",
+        "since": 1797999820000,
+        "turn_active": false,
+        "turn_started_at": null,
+        "turn_ended_at": 1797999820000,
+        "work": {
+          "count": 2,
+          "shown": 2,
+          "kinds": [
+            {
+              "kind": "subagent",
+              "count": 2
+            }
+          ]
+        },
+        "ask": null,
+        "error_reason": null,
+        "resume_at": null,
+        "scheduled": false,
+        "reset_at": null,
+        "limit_reset": false,
+        "unread": false,
+        "review": false,
+        "child": false,
+        "child_tabs": 0,
+        "done_marked": false,
+        "dormant": false,
+        "needs_you": false,
+        "basis": "transcript",
+        "checked_at": 1798000000000
+      },
+      "text": "実行中の処理 2 件 · 返答 3分前",
+      "section": "running",
+      "counted": false
+    },
+    {
+      "name": "background, number not known",
+      "seat": {
+        "v": 1,
+        "kind": "background",
+        "since": 1797999820000,
+        "turn_active": false,
+        "turn_started_at": null,
+        "turn_ended_at": 1797999820000,
+        "work": {
+          "count": null,
+          "shown": null,
+          "kinds": []
+        },
+        "ask": null,
+        "error_reason": null,
+        "resume_at": null,
+        "scheduled": false,
+        "reset_at": null,
+        "limit_reset": false,
+        "unread": false,
+        "review": false,
+        "child": false,
+        "child_tabs": 0,
+        "done_marked": false,
+        "dormant": false,
+        "needs_you": false,
+        "basis": "transcript",
+        "checked_at": 1798000000000
+      },
+      "text": "処理を実行中 · 返答 3分前",
+      "section": "running",
+      "counted": false
+    },
+    {
+      "name": "approval",
+      "seat": {
+        "v": 1,
+        "kind": "needs_answer",
+        "since": 1797999880000,
+        "turn_active": true,
+        "turn_started_at": 1797999760000,
+        "turn_ended_at": null,
+        "work": {
+          "count": 0,
+          "shown": 0,
+          "kinds": []
+        },
+        "ask": {
+          "kind": "approval",
+          "since": 1797999880000,
+          "count": 1,
+          "blocking": true
+        },
+        "error_reason": null,
+        "resume_at": null,
+        "scheduled": false,
+        "reset_at": null,
+        "limit_reset": false,
+        "unread": false,
+        "review": false,
+        "child": false,
+        "child_tabs": 0,
+        "done_marked": false,
+        "dormant": false,
+        "needs_you": true,
+        "basis": "transcript",
+        "checked_at": 1798000000000
+      },
+      "text": "要回答",
+      "section": "needsAnswer",
+      "counted": true
+    },
+    {
+      "name": "question beside running work",
+      "seat": {
+        "v": 1,
+        "kind": "needs_answer",
+        "since": 1797999880000,
+        "turn_active": false,
+        "turn_started_at": null,
+        "turn_ended_at": 1797999760000,
+        "work": {
+          "count": 1,
+          "shown": 1,
+          "kinds": [
+            {
+              "kind": "command",
+              "count": 1
+            }
+          ]
+        },
+        "ask": {
+          "kind": "input",
+          "since": 1797999880000,
+          "count": 1,
+          "blocking": true
+        },
+        "error_reason": null,
+        "resume_at": null,
+        "scheduled": false,
+        "reset_at": null,
+        "limit_reset": false,
+        "unread": false,
+        "review": false,
+        "child": false,
+        "child_tabs": 0,
+        "done_marked": false,
+        "dormant": false,
+        "needs_you": true,
+        "basis": "transcript",
+        "checked_at": 1798000000000
+      },
+      "text": "要回答 · 実行中の処理 1 件",
+      "section": "needsAnswer",
+      "counted": true
+    },
+    {
+      "name": "question that does not stop the reply",
+      "seat": {
+        "v": 1,
+        "kind": "needs_answer",
+        "since": 1797999880000,
+        "turn_active": true,
+        "turn_started_at": 1797999760000,
+        "turn_ended_at": null,
+        "work": {
+          "count": 0,
+          "shown": 0,
+          "kinds": []
+        },
+        "ask": {
+          "kind": "input",
+          "since": 1797999880000,
+          "count": 1,
+          "blocking": false
+        },
+        "error_reason": null,
+        "resume_at": null,
+        "scheduled": false,
+        "reset_at": null,
+        "limit_reset": false,
+        "unread": false,
+        "review": false,
+        "child": false,
+        "child_tabs": 0,
+        "done_marked": false,
+        "dormant": false,
+        "needs_you": true,
+        "basis": "transcript",
+        "checked_at": 1798000000000
+      },
+      "text": "要回答 · 作業中",
+      "section": "needsAnswer",
+      "counted": true
+    },
+    {
+      "name": "question, the number of jobs not told and none known",
+      "seat": {
+        "v": 1,
+        "kind": "needs_answer",
+        "since": 1797999880000,
+        "turn_active": true,
+        "turn_started_at": 1797999760000,
+        "turn_ended_at": null,
+        "work": {
+          "count": null,
+          "shown": null,
+          "kinds": []
+        },
+        "ask": {
+          "kind": "approval",
+          "since": 1797999880000,
+          "count": 1,
+          "blocking": true
+        },
+        "error_reason": null,
+        "resume_at": null,
+        "scheduled": false,
+        "reset_at": null,
+        "limit_reset": false,
+        "unread": false,
+        "review": false,
+        "child": false,
+        "child_tabs": 0,
+        "done_marked": false,
+        "dormant": false,
+        "needs_you": true,
+        "basis": "transcript",
+        "checked_at": 1798000000000
+      },
+      "text": "要回答",
+      "section": "needsAnswer",
+      "counted": true
+    },
+    {
+      "name": "question that does not stop the reply, jobs not told",
+      "seat": {
+        "v": 1,
+        "kind": "needs_answer",
+        "since": 1797999880000,
+        "turn_active": true,
+        "turn_started_at": 1797999760000,
+        "turn_ended_at": null,
+        "work": {
+          "count": null,
+          "shown": null,
+          "kinds": []
+        },
+        "ask": {
+          "kind": "input",
+          "since": 1797999880000,
+          "count": 1,
+          "blocking": false
+        },
+        "error_reason": null,
+        "resume_at": null,
+        "scheduled": false,
+        "reset_at": null,
+        "limit_reset": false,
+        "unread": false,
+        "review": false,
+        "child": false,
+        "child_tabs": 0,
+        "done_marked": false,
+        "dormant": false,
+        "needs_you": true,
+        "basis": "transcript",
+        "checked_at": 1798000000000
+      },
+      "text": "要回答 · 作業中",
+      "section": "needsAnswer",
+      "counted": true
+    },
+    {
+      "name": "question beside work of an unknown number",
+      "seat": {
+        "v": 1,
+        "kind": "needs_answer",
+        "since": 1797999880000,
+        "turn_active": false,
+        "turn_started_at": null,
+        "turn_ended_at": 1797999760000,
+        "work": {
+          "count": null,
+          "shown": null,
+          "kinds": [
+            {
+              "kind": "command",
+              "count": 1
+            }
+          ]
+        },
+        "ask": {
+          "kind": "input",
+          "since": 1797999880000,
+          "count": 1,
+          "blocking": true
+        },
+        "error_reason": null,
+        "resume_at": null,
+        "scheduled": false,
+        "reset_at": null,
+        "limit_reset": false,
+        "unread": false,
+        "review": false,
+        "child": false,
+        "child_tabs": 0,
+        "done_marked": false,
+        "dormant": false,
+        "needs_you": true,
+        "basis": "transcript",
+        "checked_at": 1798000000000
+      },
+      "text": "要回答 · 処理を実行中",
+      "section": "needsAnswer",
+      "counted": true
+    },
+    {
+      "name": "failed reply",
+      "seat": {
+        "v": 1,
+        "kind": "error",
+        "since": 1797999700000,
+        "turn_active": false,
+        "turn_started_at": null,
+        "turn_ended_at": 1797999700000,
+        "work": {
+          "count": 0,
+          "shown": 0,
+          "kinds": []
+        },
+        "ask": null,
+        "error_reason": "api",
+        "resume_at": null,
+        "scheduled": false,
+        "reset_at": null,
+        "limit_reset": false,
+        "unread": true,
+        "review": false,
+        "child": false,
+        "child_tabs": 0,
+        "done_marked": false,
+        "dormant": false,
+        "needs_you": true,
+        "basis": "transcript",
+        "checked_at": 1798000000000
+      },
+      "text": "エラー",
+      "section": "needsAnswer",
+      "counted": true
+    },
+    {
+      "name": "failed reply beside running work",
+      "seat": {
+        "v": 1,
+        "kind": "error",
+        "since": 1797999700000,
+        "turn_active": false,
+        "turn_started_at": null,
+        "turn_ended_at": 1797999700000,
+        "work": {
+          "count": 1,
+          "shown": 1,
+          "kinds": [
+            {
+              "kind": "subagent",
+              "count": 1
+            }
+          ]
+        },
+        "ask": null,
+        "error_reason": "api",
+        "resume_at": null,
+        "scheduled": false,
+        "reset_at": null,
+        "limit_reset": false,
+        "unread": false,
+        "review": false,
+        "child": false,
+        "child_tabs": 0,
+        "done_marked": false,
+        "dormant": false,
+        "needs_you": true,
+        "basis": "transcript",
+        "checked_at": 1798000000000
+      },
+      "text": "エラー · 実行中の処理 1 件",
+      "section": "needsAnswer",
+      "counted": true
+    },
+    {
+      "name": "result not taken up",
+      "seat": {
+        "v": 1,
+        "kind": "error",
+        "since": 1797999700000,
+        "turn_active": false,
+        "turn_started_at": null,
+        "turn_ended_at": 1797999700000,
+        "work": {
+          "count": 0,
+          "shown": 0,
+          "kinds": []
+        },
+        "ask": null,
+        "error_reason": "result_not_taken",
+        "resume_at": null,
+        "scheduled": false,
+        "reset_at": null,
+        "limit_reset": false,
+        "unread": false,
+        "review": false,
+        "child": false,
+        "child_tabs": 0,
+        "done_marked": false,
+        "dormant": false,
+        "needs_you": true,
+        "basis": "transcript",
+        "checked_at": 1798000000000
+      },
+      "text": "エラー",
+      "section": "needsAnswer",
+      "counted": true
+    },
+    {
+      "name": "cut off",
+      "seat": {
+        "v": 1,
+        "kind": "cut",
+        "since": 1797999280000,
+        "turn_active": false,
+        "turn_started_at": 1797998800000,
+        "turn_ended_at": null,
+        "work": {
+          "count": 0,
+          "shown": 0,
+          "kinds": []
+        },
+        "ask": null,
+        "error_reason": null,
+        "resume_at": null,
+        "scheduled": false,
+        "reset_at": null,
+        "limit_reset": false,
+        "unread": false,
+        "review": false,
+        "child": false,
+        "child_tabs": 0,
+        "done_marked": false,
+        "dormant": false,
+        "needs_you": true,
+        "basis": "transcript",
+        "checked_at": 1798000000000
+      },
+      "text": "途中で停止 · 12分前",
+      "section": "needsAnswer",
+      "counted": true
+    },
+    {
+      "name": "limit that continues by itself",
+      "seat": {
+        "v": 1,
+        "kind": "limit",
+        "since": 1797999700000,
+        "turn_active": false,
+        "turn_started_at": null,
+        "turn_ended_at": 1797999700000,
+        "work": {
+          "count": 0,
+          "shown": 0,
+          "kinds": []
+        },
+        "ask": null,
+        "error_reason": null,
+        "resume_at": null,
+        "scheduled": false,
+        "reset_at": 1798003600000,
+        "limit_reset": false,
+        "unread": false,
+        "review": false,
+        "child": false,
+        "child_tabs": 0,
+        "done_marked": false,
+        "dormant": false,
+        "needs_you": false,
+        "basis": "transcript",
+        "checked_at": 1798000000000
+      },
+      "text": "利用上限 · 14:26 に戻る",
+      "section": "limit",
+      "counted": false
+    },
+    {
+      "name": "limit that needs the user",
+      "seat": {
+        "v": 1,
+        "kind": "limit",
+        "since": 1797999700000,
+        "turn_active": false,
+        "turn_started_at": null,
+        "turn_ended_at": 1797999700000,
+        "work": {
+          "count": 0,
+          "shown": 0,
+          "kinds": []
+        },
+        "ask": null,
+        "error_reason": null,
+        "resume_at": null,
+        "scheduled": false,
+        "reset_at": 1798259200000,
+        "limit_reset": false,
+        "unread": false,
+        "review": false,
+        "child": false,
+        "child_tabs": 0,
+        "done_marked": false,
+        "dormant": false,
+        "needs_you": true,
+        "basis": "transcript",
+        "checked_at": 1798000000000
+      },
+      "text": "利用上限 · 12/26 13:26 に戻る",
+      "section": "needsAnswer",
+      "counted": true
+    },
+    {
+      "name": "limit without a time",
+      "seat": {
+        "v": 1,
+        "kind": "limit",
+        "since": 1797999700000,
+        "turn_active": false,
+        "turn_started_at": null,
+        "turn_ended_at": 1797999700000,
+        "work": {
+          "count": 0,
+          "shown": 0,
+          "kinds": []
+        },
+        "ask": null,
+        "error_reason": null,
+        "resume_at": null,
+        "scheduled": false,
+        "reset_at": null,
+        "limit_reset": false,
+        "unread": false,
+        "review": false,
+        "child": false,
+        "child_tabs": 0,
+        "done_marked": false,
+        "dormant": false,
+        "needs_you": true,
+        "basis": "transcript",
+        "checked_at": 1798000000000
+      },
+      "text": "利用上限",
+      "section": "needsAnswer",
+      "counted": true
+    },
+    {
+      "name": "limit is lifted",
+      "seat": {
+        "v": 1,
+        "kind": "limit",
+        "since": 1797999700000,
+        "turn_active": false,
+        "turn_started_at": null,
+        "turn_ended_at": 1797999700000,
+        "work": {
+          "count": 0,
+          "shown": 0,
+          "kinds": []
+        },
+        "ask": null,
+        "error_reason": null,
+        "resume_at": null,
+        "scheduled": false,
+        "reset_at": 1797998800000,
+        "limit_reset": true,
+        "unread": false,
+        "review": false,
+        "child": false,
+        "child_tabs": 0,
+        "done_marked": false,
+        "dormant": false,
+        "needs_you": true,
+        "basis": "transcript",
+        "checked_at": 1798000000000
+      },
+      "text": "上限が戻りました",
+      "section": "needsAnswer",
+      "counted": true
+    },
+    {
+      "name": "finished, not opened",
+      "seat": {
+        "v": 1,
+        "kind": "ended",
+        "since": 1797999700000,
+        "turn_active": false,
+        "turn_started_at": null,
+        "turn_ended_at": 1797999700000,
+        "work": {
+          "count": 0,
+          "shown": 0,
+          "kinds": []
+        },
+        "ask": null,
+        "error_reason": null,
+        "resume_at": null,
+        "scheduled": false,
+        "reset_at": null,
+        "limit_reset": false,
+        "unread": true,
+        "review": true,
+        "child": false,
+        "child_tabs": 0,
+        "done_marked": false,
+        "dormant": false,
+        "needs_you": false,
+        "basis": "transcript",
+        "checked_at": 1798000000000
+      },
+      "text": "要確認 · 返答 5分前",
+      "section": "review",
+      "counted": false
+    },
+    {
+      "name": "finished, opened",
+      "seat": {
+        "v": 1,
+        "kind": "ended",
+        "since": 1797999700000,
+        "turn_active": false,
+        "turn_started_at": null,
+        "turn_ended_at": 1797999700000,
+        "work": {
+          "count": 0,
+          "shown": 0,
+          "kinds": []
+        },
+        "ask": null,
+        "error_reason": null,
+        "resume_at": null,
+        "scheduled": false,
+        "reset_at": null,
+        "limit_reset": false,
+        "unread": false,
+        "review": false,
+        "child": false,
+        "child_tabs": 0,
+        "done_marked": false,
+        "dormant": false,
+        "needs_you": false,
+        "basis": "transcript",
+        "checked_at": 1798000000000
+      },
+      "text": "返答終了 · 5分前",
+      "section": "ended",
+      "counted": false
+    },
+    {
+      "name": "finished child, not opened",
+      "seat": {
+        "v": 1,
+        "kind": "ended",
+        "since": 1797999700000,
+        "turn_active": false,
+        "turn_started_at": null,
+        "turn_ended_at": 1797999700000,
+        "work": {
+          "count": 0,
+          "shown": 0,
+          "kinds": []
+        },
+        "ask": null,
+        "error_reason": null,
+        "resume_at": null,
+        "scheduled": false,
+        "reset_at": null,
+        "limit_reset": false,
+        "unread": true,
+        "review": false,
+        "child": true,
+        "child_tabs": 0,
+        "done_marked": false,
+        "dormant": false,
+        "needs_you": false,
+        "basis": "transcript",
+        "checked_at": 1798000000000
+      },
+      "text": "返答終了 · 5分前",
+      "section": "ended",
+      "counted": false
+    },
+    {
+      "name": "finished, its tabs still running",
+      "seat": {
+        "v": 1,
+        "kind": "ended",
+        "since": 1797999700000,
+        "turn_active": false,
+        "turn_started_at": null,
+        "turn_ended_at": 1797999700000,
+        "work": {
+          "count": 0,
+          "shown": 0,
+          "kinds": []
+        },
+        "ask": null,
+        "error_reason": null,
+        "resume_at": null,
+        "scheduled": false,
+        "reset_at": null,
+        "limit_reset": false,
+        "unread": true,
+        "review": false,
+        "child": false,
+        "child_tabs": 1,
+        "done_marked": false,
+        "dormant": false,
+        "needs_you": false,
+        "basis": "transcript",
+        "checked_at": 1798000000000
+      },
+      "text": "返答終了 · 子のタブ 1 件が作業中",
+      "section": "ended",
+      "counted": false
+    },
+    {
+      "name": "finished, continues by itself",
+      "seat": {
+        "v": 1,
+        "kind": "ended",
+        "since": 1797999700000,
+        "turn_active": false,
+        "turn_started_at": null,
+        "turn_ended_at": 1797999700000,
+        "work": {
+          "count": 0,
+          "shown": 0,
+          "kinds": []
+        },
+        "ask": null,
+        "error_reason": null,
+        "resume_at": 1798001080000,
+        "scheduled": true,
+        "reset_at": null,
+        "limit_reset": false,
+        "unread": true,
+        "review": false,
+        "child": false,
+        "child_tabs": 0,
+        "done_marked": false,
+        "dormant": false,
+        "needs_you": false,
+        "basis": "transcript",
+        "checked_at": 1798000000000
+      },
+      "text": "返答終了 · 13:44 に再開",
+      "section": "ended",
+      "counted": false
+    },
+    {
+      "name": "finished, work left that is no longer shown",
+      "seat": {
+        "v": 1,
+        "kind": "ended",
+        "since": 1797999700000,
+        "turn_active": false,
+        "turn_started_at": null,
+        "turn_ended_at": 1797999700000,
+        "work": {
+          "count": 1,
+          "shown": 0,
+          "kinds": [
+            {
+              "kind": "command",
+              "count": 1
+            }
+          ]
+        },
+        "ask": null,
+        "error_reason": null,
+        "resume_at": null,
+        "scheduled": false,
+        "reset_at": null,
+        "limit_reset": false,
+        "unread": false,
+        "review": false,
+        "child": false,
+        "child_tabs": 0,
+        "done_marked": false,
+        "dormant": false,
+        "needs_you": false,
+        "basis": "transcript",
+        "checked_at": 1798000000000
+      },
+      "text": "返答終了 · 5分前",
+      "section": "ended",
+      "counted": false
+    },
+    {
+      "name": "nothing asked yet",
+      "seat": {
+        "v": 1,
+        "kind": "idle",
+        "since": null,
+        "turn_active": false,
+        "turn_started_at": null,
+        "turn_ended_at": null,
+        "work": {
+          "count": 0,
+          "shown": 0,
+          "kinds": []
+        },
+        "ask": null,
+        "error_reason": null,
+        "resume_at": null,
+        "scheduled": false,
+        "reset_at": null,
+        "limit_reset": false,
+        "unread": false,
+        "review": false,
+        "child": false,
+        "child_tabs": 0,
+        "done_marked": false,
+        "dormant": false,
+        "needs_you": false,
+        "basis": "transcript",
+        "checked_at": 1798000000000
+      },
+      "text": "待機",
+      "section": "idle",
+      "counted": false
+    },
+    {
+      "name": "marked as done",
+      "seat": {
+        "v": 1,
+        "kind": "ended",
+        "since": 1797999700000,
+        "turn_active": false,
+        "turn_started_at": null,
+        "turn_ended_at": 1797999700000,
+        "work": {
+          "count": 0,
+          "shown": 0,
+          "kinds": []
+        },
+        "ask": null,
+        "error_reason": null,
+        "resume_at": null,
+        "scheduled": false,
+        "reset_at": null,
+        "limit_reset": false,
+        "unread": false,
+        "review": false,
+        "child": false,
+        "child_tabs": 0,
+        "done_marked": true,
+        "dormant": false,
+        "needs_you": false,
+        "basis": "transcript",
+        "checked_at": 1798000000000
+      },
+      "text": "完了",
+      "section": "done",
+      "counted": false
+    },
+    {
+      "name": "asleep",
+      "seat": {
+        "v": 1,
+        "kind": "ended",
+        "since": 1797999700000,
+        "turn_active": false,
+        "turn_started_at": null,
+        "turn_ended_at": 1797999700000,
+        "work": {
+          "count": 0,
+          "shown": 0,
+          "kinds": []
+        },
+        "ask": null,
+        "error_reason": null,
+        "resume_at": null,
+        "scheduled": false,
+        "reset_at": null,
+        "limit_reset": false,
+        "unread": false,
+        "review": false,
+        "child": false,
+        "child_tabs": 0,
+        "done_marked": false,
+        "dormant": true,
+        "needs_you": false,
+        "basis": "transcript",
+        "checked_at": 1798000000000
+      },
+      "text": "休止",
+      "section": "dormant",
+      "counted": false
+    },
+    {
+      "name": "CLI ended",
+      "seat": {
+        "v": 1,
+        "kind": "stopped",
+        "since": null,
+        "turn_active": false,
+        "turn_started_at": null,
+        "turn_ended_at": null,
+        "work": {
+          "count": 0,
+          "shown": 0,
+          "kinds": []
+        },
+        "ask": null,
+        "error_reason": null,
+        "resume_at": null,
+        "scheduled": false,
+        "reset_at": null,
+        "limit_reset": false,
+        "unread": false,
+        "review": false,
+        "child": false,
+        "child_tabs": 0,
+        "done_marked": false,
+        "dormant": false,
+        "needs_you": false,
+        "basis": "transcript",
+        "checked_at": 1798000000000
+      },
+      "text": "終了済み",
+      "section": "stopped",
+      "counted": false
+    },
+    {
+      "name": "cannot be read",
+      "seat": {
+        "v": 1,
+        "kind": "unknown",
+        "since": null,
+        "turn_active": false,
+        "turn_started_at": null,
+        "turn_ended_at": null,
+        "work": {
+          "count": 0,
+          "shown": 0,
+          "kinds": []
+        },
+        "ask": null,
+        "error_reason": null,
+        "resume_at": null,
+        "scheduled": false,
+        "reset_at": null,
+        "limit_reset": false,
+        "unread": false,
+        "review": false,
+        "child": false,
+        "child_tabs": 0,
+        "done_marked": false,
+        "dormant": false,
+        "needs_you": false,
+        "basis": "transcript",
+        "checked_at": 1798000000000
+      },
+      "text": "状態確認不能",
+      "section": "unknown",
+      "counted": false
+    },
+    {
+      "name": "a kind this build does not know",
+      "seat": {
+        "v": 1,
+        "kind": "later_kind",
+        "since": null,
+        "turn_active": false,
+        "turn_started_at": null,
+        "turn_ended_at": null,
+        "work": {
+          "count": 0,
+          "shown": 0,
+          "kinds": []
+        },
+        "ask": null,
+        "error_reason": null,
+        "resume_at": null,
+        "scheduled": false,
+        "reset_at": null,
+        "limit_reset": false,
+        "unread": false,
+        "review": false,
+        "child": false,
+        "child_tabs": 0,
+        "done_marked": false,
+        "dormant": false,
+        "needs_you": false,
+        "basis": "transcript",
+        "checked_at": 1798000000000
+      },
+      "text": "状態確認不能",
+      "section": "unknown",
+      "counted": false
+    },
+    {
+      "name": "an unknown kind that waits for the user",
+      "seat": {
+        "v": 1,
+        "kind": "later_kind",
+        "since": null,
+        "turn_active": false,
+        "turn_started_at": null,
+        "turn_ended_at": null,
+        "work": {
+          "count": 0,
+          "shown": 0,
+          "kinds": []
+        },
+        "ask": null,
+        "error_reason": null,
+        "resume_at": null,
+        "scheduled": false,
+        "reset_at": null,
+        "limit_reset": false,
+        "unread": false,
+        "review": false,
+        "child": false,
+        "child_tabs": 0,
+        "done_marked": false,
+        "dormant": false,
+        "needs_you": true,
+        "basis": "transcript",
+        "checked_at": 1798000000000
+      },
+      "text": "要回答",
+      "section": "needsAnswer",
+      "counted": true
+    }
+  ]
+}

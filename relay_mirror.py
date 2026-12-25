@@ -85,6 +85,11 @@ def talk_seats(overview: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
         value = {"talkId": talk_id, "title": row.get("title") or row.get("label") or "",
                  "lastOutputAt": row.get("lastOutputAt"), "status": row.get("status")}
         old = found.get(talk_id)
+        # A state can change without output or another word for it; checked_at changes without news.
+        if isinstance(row.get("seat"), dict):
+            value["seat"] = {key: item for key, item in row["seat"].items() if key != "checked_at"}
+        elif old and "seat" in old:
+            value["seat"] = old["seat"]  # the pane row of the same talk carries none
         if old is None or timestamp(value["lastOutputAt"]) > timestamp(old["lastOutputAt"]):
             found[talk_id] = value
 
@@ -164,7 +169,9 @@ class Mirror:
             return "timeout", None
 
     def _save_payload(self, path: Path, payload: Dict[str, Any]) -> str:
-        mirrored_at = iso_at(self.clock)
+        # A list is as old as the PC server's last read of mycmux, not as this copy.
+        read_at = timestamp(payload.get("mycmuxReadAt"))
+        mirrored_at = iso_at((lambda: read_at) if read_at > 0 else self.clock)
         self._write(path, {"payload": payload, "mirroredAt": mirrored_at})
         return mirrored_at
 
@@ -217,6 +224,7 @@ class Mirror:
             if (not isinstance(old, dict)
                     or old.get("lastOutputAt") != seat["lastOutputAt"]
                     or old.get("status") != seat["status"]
+                    or old.get("seat") != seat.get("seat")
                     or old.get("lastHttpStatus") not in (200, 404, 410)
                     or (not path.is_file() and old.get("lastHttpStatus") not in (404, 410))):
                 changed.append(seat)
@@ -237,6 +245,7 @@ class Mirror:
             entry = dict(old)
             entry["lastHttpStatus"] = status
             if status == 200 and payload is not None:
+                entry.pop("seat", None)
                 entry.update(seat)
                 entry["mirroredAt"] = self._save_payload(self.root / "talk" / (talk_id + ".json"), payload)
             elif status in (404, 410) or not old:

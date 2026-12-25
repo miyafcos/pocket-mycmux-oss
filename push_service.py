@@ -17,7 +17,7 @@ import time
 import unicodedata
 from collections import OrderedDict
 from concurrent.futures import Future, TimeoutError as FutureTimeout
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
@@ -34,6 +34,10 @@ TEST_BODY = "通知の試しです。このまま届けば設定は合ってい�
 APPROVAL_SUBTITLE = "承認を待っています"
 QUESTION_SUBTITLE = "質問に答えを待っています"
 WAITING_SUBTITLE = "承認か質問で止まっています"
+# A question the reply goes on behind (Codex): nothing has stopped, so nothing says so.
+ASIDE_BODY = "作業を続けながら、答えを待っている席があります"
+ASIDE_LABEL_BODY = "作業を続けながら、答えを待っています"
+MANY_ASIDE_BODY = "答えを待っている席が {n} 件あります"
 DEFAULT_TOPIC = "dev.miyazaki.pocket"
 COMPLETED_BODY = "\u8fd4\u7b54\u304c\u7d42\u308f\u3063\u305f\u5e2d\u304c\u3042\u308a\u307e\u3059\u3002"
 COMPLETED_LABEL_BODY = "\u8fd4\u7b54\u304c\u7d42\u308f\u308a\u307e\u3057\u305f\u3002"
@@ -43,6 +47,10 @@ SEND_SECONDS = 15.0
 TEST_SECONDS = 20.0
 JOIN_SECONDS = 5.0
 JWT_REFRESH_SECONDS = 1200.0
+#: The icon number alone is pushed at most this often.
+BADGE_INTERVAL_SECONDS = 60.0
+#: mycmux decides every row within this long of its start; earlier counts are partial.
+BADGE_START_SECONDS = 10.0
 TOKEN = re.compile(r"[0-9a-f]{64,200}\Z", re.ASCII)
 BUILD = re.compile(r"[0-9A-Za-z._-]{0,32}\Z", re.ASCII)
 REASONS = frozenset((
@@ -114,6 +122,8 @@ class Wait:
     kind: str
     since: float
     completed: bool = False
+    #: False: the reply goes on behind the question.
+    stops: bool = True
 
 
 @dataclass(frozen=True)
@@ -122,6 +132,24 @@ class Decision:
     due: tuple[Wait, ...]
     held: tuple[Wait, ...]
     badge: int
+    #: Conversations that need the user, by their seats. None: mycmux sends no seats.
+    count: int | None = None
+
+
+def _aside_ask(view: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """The seat's question, when the reply goes on behind it."""
+    seat = view.get("seat")
+    ask = seat.get("ask") if isinstance(seat, dict) else None
+    return ask if isinstance(ask, dict) and ask.get("blocking") is False else None
+
+
+def _asked_by_seat(session: str, view: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """A question that does not stop the reply leaves attention empty; only the seat names it."""
+    ask = _aside_ask(view)
+    if ask is None or view["seat"].get("needs_you") is not True:
+        return None
+    return {"kind": "approval" if ask.get("kind") == "approval" else "input",
+            "attention_id": f"seat:{session}:{ask.get('since')}"}
 
 
 def evaluate_waits(views: Mapping[str, Any], now: float, previous: Mapping[str, Wait],
@@ -133,18 +161,24 @@ def evaluate_waits(views: Mapping[str, Any], now: float, previous: Mapping[str, 
     badge = 0
     if not connected:
         return Decision({}, (), (), 0)
+    needs = [view["seat"].get("needs_you") is True for view in views.values()
+             if isinstance(view, dict) and isinstance(view.get("seat"), dict)]
+    count = sum(needs) if needs else None
     for session, view in views.items():
         if not isinstance(session, str) or not session or not isinstance(view, dict):
             continue
         attention = view.get("attention")
         if view.get("lifecycle") != "alive" or not isinstance(attention, dict):
             continue
+        if attention.get("kind") not in ("input", "approval"):
+            attention = _asked_by_seat(session, view) or attention
         kind, attention_id = attention.get("kind"), attention.get("attention_id")
         if kind not in ("input", "approval") or not isinstance(attention_id, str):
             continue
         prior = previous.get(session)
         since = prior.since if prior and prior.attention_id == attention_id else now
-        wait = Wait(session, attention_id, kind, min(since, now), attention.get("completed") is True)
+        wait = Wait(session, attention_id, kind, min(since, now), attention.get("completed") is True,
+                    _aside_ask(view) is None)
         observed[session] = wait
         elapsed = now - wait.since
         if elapsed < config.settle_seconds:
@@ -157,7 +191,7 @@ def evaluate_waits(views: Mapping[str, Any], now: float, previous: Mapping[str, 
         badge += 1
         if attention_id not in sent:
             due.append(wait)
-    return Decision(observed, tuple(due), tuple(held), badge)
+    return Decision(observed, tuple(due), tuple(held), badge if count is None else count, count)
 
 
 def windows_idle_seconds() -> float | None:
@@ -460,10 +494,13 @@ def payload_for(waits: tuple[Wait, ...], metadata: Mapping[str, Any], detail: st
         alert["title"] = label if named else TITLE
         alert["body"] = ((APPROVAL_LABEL_BODY if named else APPROVAL_BODY) if wait.kind == "approval"
                          else (INPUT_LABEL_BODY if named else INPUT_BODY))
+        if not wait.stops:
+            alert["body"] = ASIDE_LABEL_BODY if named else ASIDE_BODY
         collapse = "w-" + session_hash(wait.session, 16)
     else:
         pocket.update(type="waiting-many", sessions=[wait.session for wait in waits[:10]], count=len(waits))
-        alert["body"] = MANY_BODY.format(n=len(waits))
+        many = MANY_BODY if all(wait.stops for wait in waits) else MANY_ASIDE_BODY
+        alert["body"] = many.format(n=len(waits))
         collapse = "w-many"
     aps: dict[str, Any] = {"alert": alert, "sound": "default", "thread-id": "pocket.waiting",
                            "category": "pocket.waiting", "interruption-level": "time-sensitive"}
@@ -476,6 +513,9 @@ def payload_for(waits: tuple[Wait, ...], metadata: Mapping[str, Any], detail: st
         # Even an unavailable detail read keeps the legacy named/anonymous body.
         alert["body"] = ((APPROVAL_LABEL_BODY if label else APPROVAL_BODY) if wait.kind == "approval"
                          else (INPUT_LABEL_BODY if label else INPUT_BODY))
+        if not wait.stops:
+            alert["subtitle"] = ASIDE_LABEL_BODY
+            alert["body"] = ASIDE_LABEL_BODY if label else ASIDE_BODY
         if selection and not wait.completed:
             ask, dialog = selection.get("ask"), selection.get("dialog")
             if selection.get("agyApproval") is True and isinstance(ask, dict):
@@ -667,6 +707,8 @@ class Job:
     future: Future = field(default_factory=Future)
     deadline: float | None = None
     cancelled: threading.Event = field(default_factory=threading.Event)
+    #: Only the icon number, read when it is sent.
+    badge: bool = False
 
 
 class PushService:
@@ -680,12 +722,15 @@ class PushService:
                  signer: Callable[[Config, int], str] = sign_jwt,
                  clock: Callable[[], float] = time.time,
                  monotonic: Callable[[], float] = time.monotonic,
-                 last_input: Callable[[], float | None] = windows_idle_seconds) -> None:
+                 last_input: Callable[[], float | None] = windows_idle_seconds,
+                 readable: Callable[[], bool] = lambda: True) -> None:
         self.state_dir = Path(state_dir)
         self.config_file = config_file if config_file is not None else config_path()
         self.snapshot = snapshot or (lambda: (False, {}, None))
         self.metadata, self.signer = metadata, signer
         self.selection = selection
+        #: False while mycmux has not been read for a while: the number then stays as it is.
+        self.readable = readable
         self._detail_slot = threading.Lock()
         self._observation_lock = threading.Lock()
         self.transport = transport if transport is not None else APNsTransport()
@@ -697,6 +742,13 @@ class PushService:
         self._generation: Any = None
         self._pending: set[str] = set()
         self._held: set[str] = set()
+        #: Per device: the number it last got ("count") and when a number alone was last sent ("at").
+        self._badges: dict[str, dict[str, float]] = {}
+        #: Whether this connection has sent seats.
+        self._seated = False
+        self._badge_seen: tuple[int, float] | None = None
+        self._badge_queued = False
+        self._connected_at = float("-inf")
         self._cooldowns: dict[str, float] = {}
         self._cooldown_errors: dict[str, str] = {}
         self._dirty_files: set[str] = set()
@@ -733,6 +785,14 @@ class PushService:
             raw = json.loads((self.state_dir / "push_sent.json").read_text(encoding="utf-8"))
             if isinstance(raw, list):
                 self.sent = OrderedDict((value, None) for value in raw[-500:] if isinstance(value, str))
+        except (OSError, ValueError, TypeError):
+            pass
+        try:
+            raw = json.loads((self.state_dir / "push_badges.json").read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                self._badges = {
+                    token: {key: value[key] for key in ("count", "at") if type(value.get(key)) in (int, float)}
+                    for token, value in raw.items() if token in self.devices and isinstance(value, dict)}
         except (OSError, ValueError, TypeError):
             pass
 
@@ -864,9 +924,16 @@ class PushService:
                 if generation != self._generation:
                     self._observed = {}
                     self._generation = generation
+                    self._connected_at = self.monotonic()
+                    self._seated = False
                 decision = evaluate_waits(views, self.monotonic(), self._observed, set(self.sent), config,
                                           idle, connected=connected)
                 self._observed = decision.observed
+                if decision.count is not None:
+                    self._seated = True
+                elif connected and self._seated:
+                    # mycmux sends seats and none is left: nobody is waiting, which is not "unknown".
+                    decision = replace(decision, count=decision.badge)
                 return decision
 
     def _matching_devices(self, config):
@@ -886,7 +953,8 @@ class PushService:
         with self._lock:
             if self._dirty_files and self.monotonic() >= self._state_retry_at:
                 for name in tuple(self._dirty_files):
-                    value = self.devices if name == "push_devices.json" else list(self.sent)
+                    value = (self.devices if name == "push_devices.json" else
+                             self._badges if name == "push_badges.json" else list(self.sent))
                     self._persist(name, value)
             if not config.configured or not self.devices or self._stop.is_set():
                 self._held.clear()
@@ -904,6 +972,7 @@ class PushService:
             self._held = held
             waits = tuple(wait for wait in decision.due if wait.attention_id not in self._pending)
             if not waits:
+                self._queue_badge(decision.count if self.readable() else None, config.settle_seconds, matching)
                 return
             # Devices resting after 429 must not create a hot retry loop.
             if all(self._cooldowns.get(token, 0) > self.monotonic() for token in matching):
@@ -913,6 +982,67 @@ class PushService:
                 self._pending.update(wait.attention_id for wait in waits)
             except queue.Full:
                 self._log("skipped", "waiting", reason="queueFull")
+
+    def _badge_due(self, token: str, count: int) -> bool:
+        """Caller holds _lock. Whether this device can be sent the number now."""
+        last = self._badges.get(token, {})
+        return (last.get("count") != count
+                and not 0 <= self.clock() - last.get("at", -math.inf) < BADGE_INTERVAL_SECONDS
+                and self._cooldowns.get(token, 0) <= self.monotonic())
+
+    def _note_badge(self, token: str, **values: float) -> None:
+        """Caller holds _lock."""
+        self._badges[token] = {**self._badges.get(token, {}), **values}
+        self._badges = {key: value for key, value in self._badges.items() if key in self.devices}
+        self._persist("push_badges.json", self._badges, "badge")
+
+    def _queue_badge(self, count: int | None, settle: float, tokens: list[str]) -> None:
+        """Caller holds _lock. The number on the icon, when it changed and no alert carries it."""
+        now = self.monotonic()
+        if count is None:
+            self._badge_seen = None
+            return
+        if self._badge_seen is None or self._badge_seen[0] != count:
+            self._badge_seen = (count, now)
+        if (self._badge_queued or self._pending
+                or now - self._badge_seen[1] < settle
+                or now - self._connected_at < BADGE_START_SECONDS
+                or not any(self._badge_due(token, count) for token in tokens)):
+            return
+        try:
+            self._jobs.put_nowait(Job(badge=True))
+        except queue.Full:
+            return
+        self._badge_queued = True
+
+    def _deliver_badge(self) -> Result:
+        """No alert and no sound: the phone only redraws the number on the icon."""
+        config = load_config(self.config_file)
+        if not config.configured or self._stop.is_set():
+            return Result(error="noConfig")
+        count = self._decision(config).count
+        if count is None:
+            return Result(error="waitCleared")
+        with self._lock:
+            devices = [(token, dict(device)) for token, device in self.devices.items()
+                       if device["bundleId"] == config.topic and self._badge_due(token, count)]
+        payload = {"aps": {"badge": count},
+                   "pocket": {"v": 1, "type": "badge", "at": int(self.clock() * 1000)}}
+        result = Result(error="deviceNotFound")
+        for token, device in devices:
+            if not self.readable():  # asked right before each send
+                return Result(error="waitCleared")
+            with self._lock:
+                # Written down before the send, so that a restart right after it does not send again.
+                self._note_badge(token, at=self.clock())
+            result = self._send_one(token, device, config, payload, "w-badge")
+            self._log("sent" if result.status == 200 else "failed", "badge", (), result.status,
+                      result.reason if result.error else None, result.error)
+            if result.status == 200:
+                with self._lock:
+                    self._note_badge(token, count=count)
+                    self.last_sent_at = int(self.clock() * 1000)
+        return result
 
     def _watch_loop(self) -> None:
         while not self._stop.is_set():
@@ -976,12 +1106,12 @@ class PushService:
                 with self._lock:
                     self._active_job = job
                 try:
-                    result = self._deliver(job)
+                    result = self._deliver_badge() if job.badge else self._deliver(job)
                 except Exception:
                     result = Result(error="pushFailed")
                     with self._lock:
                         self.last_error = "pushFailed"
-                        if job.token is None:
+                        if job.token is None and not job.badge:
                             for token in self.devices:
                                 if self._cooldowns.get(token, 0) <= self.monotonic():
                                     self._cooldowns[token] = self.monotonic() + 60
@@ -990,6 +1120,8 @@ class PushService:
                 finally:
                     with self._lock:
                         self._pending.difference_update(wait.attention_id for wait in job.waits)
+                        if job.badge:
+                            self._badge_queued = False
                         self._active_job = None
                 job.future.set_result(result)
                 self._jobs.task_done()
@@ -1110,15 +1242,17 @@ class PushService:
                 if not current_waits:
                     break
             at = int(self.clock() * 1000)
+            # The number stays as it is on the icon while mycmux is not being read.
+            number = decision.badge if decision.count is None or self.readable() else 0
             try:
                 payload, collapse = payload_for(current_waits, metadata, device["detail"], at,
-                                                decision.badge, selection=selection, build=device.get("build", ""))
+                                                number, selection=selection, build=device.get("build", ""))
             except Exception:
                 if device["detail"] != "full" or selection is None:
                     raise
                 # A malformed parser result must not suppress the waiting alert
                 # or expose its exception text through the sender's result.
-                payload, collapse = payload_for(current_waits, metadata, "full", at, decision.badge,
+                payload, collapse = payload_for(current_waits, metadata, "full", at, number,
                                                 build=device.get("build", ""))
             result = self._send_one(token, device, config, payload, collapse, deadline=job.deadline,
                                     is_test=job.token is not None)
@@ -1132,6 +1266,8 @@ class PushService:
                 if result.status == 200:
                     delivered.update((wait.attention_id, wait) for wait in current_waits)
                     self.last_sent_at = int(self.clock() * 1000)
+                    if job.token is None and "badge" in payload["aps"]:
+                        self._note_badge(token, count=payload["aps"]["badge"])
                     if job.token is not None and self._cooldown_errors.get(token) != "apnsRateLimited":
                         self._cooldowns.pop(token, None)
                         self._cooldown_errors.pop(token, None)

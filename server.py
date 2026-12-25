@@ -391,6 +391,10 @@ def read_tailscale_status(timeout: float = 2) -> dict[str, Any]:
     options: dict[str, Any] = {}
     if sys.platform == "win32":
         options["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
+    if sys.platform == "darwin":
+        # Started from the Dock there is no terminal around us. The executable in
+        # Tailscale's app then acts as the app: an error text with exit status 0.
+        options["env"] = {**os.environ, "TAILSCALE_BE_CLI": "1"}
     completed = subprocess.run(
         [_tailscale_cli(), "status", "--json"],
         capture_output=True, text=True, encoding="utf-8", timeout=timeout,

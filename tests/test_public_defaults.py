@@ -68,3 +68,23 @@ def test_empty_origin_is_removed_from_constructor_allowlist():
     expression = ast.Expression(body=assignment.value)
     assert eval(compile(expression, "allowlist-expression", "eval"),
                 {"configured_origins": {"", "https://example.test"}}) == {"https://example.test"}
+
+
+def test_the_tailscale_app_is_told_to_act_as_its_cli():
+    import json
+    import subprocess
+    from types import SimpleNamespace
+    asked = {}
+
+    def run(command, env=None, **options):
+        asked[system.platform] = env
+        return SimpleNamespace(stdout='{"Self": {}}')
+
+    system = SimpleNamespace(platform="darwin")
+    read = load_function("read_tailscale_status", {
+        "Any": object, "json": json, "sys": system, "os": SimpleNamespace(environ={"HOME": "/Users/someone"}),
+        "subprocess": SimpleNamespace(run=run, CompletedProcess=subprocess.CompletedProcess), "_tailscale_cli": lambda: "tailscale"})
+    read()
+    system.platform = "win32"
+    read()
+    assert asked == {"darwin": {"HOME": "/Users/someone", "TAILSCALE_BE_CLI": "1"}, "win32": None}

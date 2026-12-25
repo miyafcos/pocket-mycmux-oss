@@ -1,13 +1,17 @@
 """What a process runs, and whether it still does.
 
 mycmux names the process of a seat (status --session, view.process) and goes on naming it for a
-while after it ended. Asking Windows tells at once, and tells one run of a CLI from the next.
+while after it ended. Asking the system tells at once, and tells one run of a CLI from the next.
 """
 from __future__ import annotations
 
+import calendar
 import ctypes
 import ntpath
 import os
+import posixpath
+import subprocess
+import time
 
 _QUERY_LIMITED = 0x1000  # PROCESS_QUERY_LIMITED_INFORMATION
 _COMMAND_LINE = 60  # ProcessCommandLineInformation, Windows 8.1 and later
@@ -68,6 +72,20 @@ def started_in(second: int) -> list[int]:
                 found.append(pid)
             kernel.CloseHandle(handle)
     return found
+
+
+def name_on_mac(pid: int, second: int) -> str:
+    """The name a process goes by on macOS ("claude" for /opt/homebrew/bin/claude).
+
+    Empty once it has ended, when the id belongs to a process that did not start in `second`, or when it cannot be told.
+    """
+    try:
+        said = subprocess.run(["/bin/ps", "-o", "lstart=,comm=", "-p", str(pid)], env={"LC_ALL": "C", "TZ": "UTC"},
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=5).stdout
+        started = calendar.timegm(time.strptime(said[:24], "%a %b %d %H:%M:%S %Y"))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return ""
+    return posixpath.basename(said[24:].strip()) if started == second else ""
 
 
 def running(pid: int, second: int | None = None) -> tuple[str, list[str]] | None:

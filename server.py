@@ -4818,8 +4818,10 @@ def _codex_free(state: dict[str, Any], tab: dict[str, Any], snapshot: Any, *, fo
     return _codex_turn_over(state, tab)
 
 
-def _screen_cursor(session_id: str, bridge: Callable[..., Any]) -> tuple[int, int] | None:
-    """The column of the terminal's cursor, -1 while it is hidden, and how many rows are under it.
+def _screen_cursor(
+    session_id: str, bridge: Callable[..., Any], *, hidden_too: bool = False,
+) -> tuple[int, int] | None:
+    """The column of the terminal's cursor, -1 while it is hidden unless `hidden_too`, and how many rows are under it.
     None when that cannot be told, as in a pane somebody scrolled up."""
     try:
         shot = bridge("screen", "--session", session_id)
@@ -4829,7 +4831,8 @@ def _screen_cursor(session_id: str, bridge: Callable[..., Any]) -> tuple[int, in
     if not isinstance(cursor, dict) or any(
             type(number) is not int for number in (cursor.get("col"), cursor.get("row"), shot.get("rows"))):
         return None
-    return cursor["col"] if cursor.get("visible") is not False else -1, shot["rows"] - 1 - cursor["row"]
+    shown = hidden_too or cursor.get("visible") is not False
+    return cursor["col"] if shown else -1, shot["rows"] - 1 - cursor["row"]
 
 
 #: Codex 0.177 draws two rows under its input box, up to six in a narrow pane. More of them are another program's.
@@ -12168,8 +12171,10 @@ def _bring_draft_back(tab: dict[str, Any], bridge: Callable[..., Any], *, press:
 
 def _claude_runs(tab: dict[str, Any], snapshot: Any) -> bool:
     """Whether the process of this seat is Claude Code and still runs. Without its input line the screen of a shell,
-    or of whatever was started there since, looks the same. Windows knows at once."""
+    or of whatever was started there since, looks the same. The system knows at once."""
     process = agy_binding.process_for(snapshot, tab["sessionId"])
+    if process is not None and sys.platform == "darwin":
+        return process_args.name_on_mac(process.pid, process.started // 1000) == "claude"
     found = process_args.running(process.pid, process.started // 1000) if process is not None else None
     return found is not None and found[0] == "claude"
 
@@ -12210,8 +12215,9 @@ def _redraw_claude_screen(
                 or not _claude_runs(tab, snapshot)):
             return False
         _guard_selection(tab, bridge, screen)
-        # A question or a page over the input line hides the cursor. In a line only missing from the copy it stands.
-        cursor = _screen_cursor(session_id, bridge)
+        # A question or a page over the input line sends the cursor to the left edge. In a line only missing from the
+        # copy it stands, shown or hidden (see picker_screen.composer_cells).
+        cursor = _screen_cursor(session_id, bridge, hidden_too=True)
         if (cursor is None or cursor[0] < EMPTY_INPUT_COLUMN
                 or not _press_claude_key(tab, bridge, CLAUDE_REDRAW_KEY, expectations)):
             return False

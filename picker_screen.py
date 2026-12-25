@@ -107,8 +107,8 @@ class Composer(NamedTuple):
 _RULE_START = re.compile(r"^\s*\u2500{3,}")
 #: The rule above a draft too tall for the box, when the rows shown around the cursor leave out the one with the sign.
 CUT_RULE_RE = re.compile(r"^\s*\u2500{3,}\s*\u2191 \d+ more\b")
-#: The bit of a faint cell in mycmux's `screen` answer.
-_FAINT = 8
+#: The bits of a faint cell and of one in reverse video in mycmux's `screen` answer.
+_FAINT, _REVERSE = 8, 16
 #: Words a list of names can open on ("/mo", "@src", ":smi", "/add-dir C:/"). It covers the row of notices.
 _LISTED_RE = re.compile(r"@|(?:^|\s)[/:]")
 #: Where the names stand in it, the chosen one behind the sign. What they mean stands further right, and goes on below.
@@ -157,12 +157,17 @@ def composer_cells(shot: dict[str, Any]) -> Composer | None:
     """Read the input box the cursor stands in from the cells of mycmux's `screen` answer.
 
     Letters alone cannot tell a draft from what Claude Code writes into an empty box. The cells can: every letter
-    of its own is faint, and the cursor still stands before the first one. None: the cursor is hidden, scrolled out
-    of sight or somewhere else, so nothing is known about the box, or what is typed there goes to a background agent
-    whose conversation somebody opened on the PC ("Message @general-purpose", seen on 2026-12-23).
+    of its own is faint, and the cursor still stands before the first one. None: the cursor is scrolled out of sight
+    or somewhere else, so nothing is known about the box, or what is typed there goes to a background agent whose
+    conversation somebody opened on the PC ("Message @general-purpose", seen on 2026-12-23).
+
+    A hidden cursor counts where it stands. Claude Code hides it until it has its settings from the service, and
+    where those are turned off, and draws its own in that place: a cell in reverse video, the first letter of its own
+    words included. While the box does not take what is typed the cursor goes to the left edge, under the box
+    (both seen in Claude Code 2.1.358 on 2026-12-25).
     """
     rows, cursor, height, columns = shot.get("lines"), shot.get("cursor"), shot.get("rows"), shot.get("cols")
-    if (not isinstance(rows, list) or not isinstance(cursor, dict) or cursor.get("visible") is False
+    if (not isinstance(rows, list) or not isinstance(cursor, dict)
             or any(type(number) is not int for number in (height, columns, cursor.get("col"), cursor.get("row")))):
         return None
     rows, at = rows[-height:], cursor["row"]
@@ -183,13 +188,17 @@ def composer_cells(shot: dict[str, Any]) -> Composer | None:
     elif not texts[top + 1].lstrip().startswith("\u276f"):
         return None
     sign, *typed = runs
+    hidden = cursor.get("visible") is False
+    if hidden and cursor["col"] < sign[0] + 2:
+        return None
     beside = sign[2].strip()[1:]
     letters = "".join("".join(text.split()) for text in (beside, *(run[2] for run in typed)))
     if letters.startswith("Message@") or any(_AGENT_SHOWN_RE.match(text) for text in texts[bottom + 1:]):
         return None
     return Composer(
         letters,
-        placeholder=(bool(typed) and not beside.strip() and all(run[5] & _FAINT for run in typed)
+        placeholder=(not beside.strip() and any(run[5] & _FAINT for run in typed)
+                     and all(run[5] & _FAINT or hidden and run[5] & _REVERSE and run[0] == cursor["col"] for run in typed)
                      and at == top + 1 and cursor["col"] == sign[0] + 2),
         stashed=_another_draft_waits(rows[:top], columns,
                                      " ".join(run[2] for row in rows[top + 1:bottom] for run in row)))

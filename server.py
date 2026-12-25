@@ -49,7 +49,7 @@ import uuid
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Callable, Literal
+from typing import Any, Callable, Literal, NamedTuple
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 import pad_service
@@ -804,6 +804,12 @@ FILE_READ_QUEUE = 8
 RESERVATION_TTL_SECONDS = 14 * 24 * 60 * 60
 RESERVATION_PENDING_TTL_SECONDS = 24 * 60 * 60
 RESERVATION_INTERVAL_SECONDS = 10.0
+#: The same for a message whose seat is still starting (`_starting`). Ten seconds stood between the seat's first input
+#: line and the first message in it, and ten more when that line was still being drawn (2026-12-24).
+STARTING_POLL_SECONDS = 1.0
+#: How long a request to stop a message waits for an attempt to write it to end. At a seat that starts they follow
+#: each other every second, and most of them leave the message waiting.
+CANCEL_WAIT_SECONDS = 3.0
 RESERVATION_PER_SESSION_COUNT = 20
 RESERVATION_GLOBAL_COUNT = 200
 RESERVATION_PER_SESSION_BYTES = 64 * 1024
@@ -823,12 +829,17 @@ SEND_CONFIRM_READ_LIMIT = 8 * 1024 * 1024
 #: once, so the phone can resend.
 #: deliver_to_tab's answer to a write mycmux turned away before its first byte (_refused_unwritten).
 GUARD_STALE_DELIVERY = "guarded write was stale"
-#: Fresh reads and writes after a stale refusal, before the send fails as unconfirmed.
+#: Fresh reads and writes after a stale refusal, before the message is kept for the worker.
 SEND_STALE_RETRIES = 2
 SEND_STALE_RETRY_PAUSE_SECONDS = 0.3
+#: No other try is begun after this long: the phone waits for the answer, the web page eight seconds.
+SEND_STALE_SECONDS = 4.0
+#: deliver_to_tab's answer when the message is in the line and its Enter was turned away, over and over or with the
+#: line out of sight. None was written yet, so _confirm_outcome need not wait to press it.
+ENTER_TURNED_AWAY = "enter was turned away"
 SEND_CONFIRM_REASONS = frozenset({
     "sent text remains in the input prompt", "current input line was not identified",
-    "screen delivery check did not complete",
+    "screen delivery check did not complete", ENTER_TURNED_AWAY,
 })
 HTTP_HEADER_TIMEOUT_SECONDS = 8.0
 HTTP_BODY_TIMEOUT_SECONDS = 10.0
@@ -2688,6 +2699,9 @@ class SocketBridge:
                 "commandArgv": command_argv,
             }
             write = True  # An uncertain spawn must never retry through the CLI.
+        elif command == "start-tab":
+            cmd, payload = "pane.start_tab", {"sessionId": options.get("--session")}
+            write = True
         elif command == "close-tab":
             cmd, payload = "pane.close_tab", {"sessionId": options.get("--session"), "force": False}
             write = True
@@ -2716,9 +2730,9 @@ class SocketBridge:
                 raise BridgeError("terminalReadUnavailable") from None
             if write:
                 code = str(exc)
-                if command == "rename" and code == "socketRequestFailed":
+                if command in {"rename", "start-tab"} and code == "socketRequestFailed":
                     # mycmux answered and refused; it is reachable, so say so.
-                    raise BridgeError("renameFailed") from None
+                    raise BridgeError("renameFailed" if command == "rename" else "startRefused") from None
                 if code.startswith("socket"):
                     self.last_error = "socketUnavailable"
                 raise BridgeError("lastTabRefused" if code == "lastTabRefused" else "bridgeUnavailable") from None
@@ -4432,6 +4446,13 @@ def _never_started(tab, record):
             and kept is not None and time.time() > kept + LAUNCH_START_SECONDS)
 
 
+def _not_started_yet(tab: dict[str, Any], launched_at: Any) -> bool:
+    """Launched from the phone a moment ago, and its terminal has shown nothing yet. mycmux starts it just after."""
+    launched = _parse_timestamp(launched_at)
+    return (launched is not None and time.time() < launched + LAUNCH_START_SECONDS
+            and tab.get("lastOutputAt") is None)
+
+
 def _agy_record(conversation):
     return agy_transcript.record_path(AGY_TRANSCRIPT_ROOT, conversation)
 
@@ -5398,7 +5419,7 @@ def _session_topic_instruction(record: Any, kind: str, *, raw: bool = False) -> 
             return None
     if not text:
         return None
-    text = re.sub(r"</?pasted_content\b[^>]*>", "", text).strip()
+    text = CLAUDE_PASTED_CONTENT_RE.sub("", text).strip()
     text = re.sub(r"^(?:(?:\[Image\s+#?\d+\]|Image\s+#?\d+\b)\s*)+", "", text).strip()
     if raw:
         return text
@@ -9427,6 +9448,14 @@ class LaunchService:
                 return agent if row.get("sessionId") == session_id and agent in TALK_AGENTS else None
         return None
 
+    def _start_tab(self, session_id: str) -> None:
+        """In the workspace the PC has open, mycmux starts a new tab only once its window draws it: never while the
+        window is minimized (2026-12-24). A tab that runs already is left as it is."""
+        try:
+            self.bridge("start-tab", "--session", session_id)
+        except BridgeError as exc:
+            _log_server_error(f"launch_start {exc.detail}")
+
     def launch(self, payload: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(payload, dict):
             raise LaunchError(400, "launchBodyInvalid")
@@ -9516,9 +9545,13 @@ class LaunchService:
             )
         except OSError as exc:
             _log_server_error(f"launch_ledger {exc}")
+        # The tab is there: its answer waits for nothing more.
+        threading.Thread(target=self._start_tab, args=(session_id,), name="launch-start", daemon=True).start()
         return {
             "tabId": tab_id,
             "sessionId": session_id,
+            # The tab's name, also the one made here when the phone gave none.
+            "label": label,
             "target": target,
             "placement": placement,
             # What the pane did with the request, not what was asked for: the
@@ -10978,18 +11011,39 @@ def _refused_unwritten(reply: dict[str, Any]) -> bool:
     "PTY_INPUT_REVISION_CONFLICT:12", "pending_prompt"; mycmux 0.91). These fields are not.
     """
     written = ("ok", "confirmed", "textWritten", "enterWritten", "writeMayHaveOccurred")
-    return reply.get("sent") is False and not any(reply.get(field) is True for field in written)
+    return (reply.get("sent") is False and not reply.get("queuedBytes")
+            and not any(reply.get(field) is True for field in written))
+
+
+#: Seats that got a Ctrl+S or Ctrl+L from here. mycmux (0.91.1) takes a text written alone for a message that still
+#: waits for its Enter, and turns the next lone Enter away, once, if the seat has moved on since.
+_CLAUDE_KEY_SEATS: set[str] = set()
+
+
+def _delivery_command(bridge: Callable[..., Any], *command: str) -> tuple[Any, Any]:
+    def once() -> tuple[Any, Any]:
+        source = _socket_source(bridge)
+        reply = (_run_bridge_cli(*command, include_exit=True)
+                 if source is not None and source.cli is _run_bridge_cli else bridge(*command))
+        return reply if isinstance(reply, tuple) and len(reply) == 2 else (0, reply)
+
+    exit_code, result = once()
+    if command[3:5] == ("--key", "enter") and command[2] in _CLAUDE_KEY_SEATS:
+        _CLAUDE_KEY_SEATS.discard(command[2])
+        if isinstance(result, dict) and _refused_unwritten(result):
+            return once()  # the same guards turn it away again if it was for any other reason
+    return exit_code, result
 
 
 def _guarded_bridge_reply(bridge, session_id, *args):
-    command = ("send", "--session", session_id, *args)
-    source = _socket_source(bridge)
-    reply = (_run_bridge_cli(*command, include_exit=True)
-             if source is not None and source.cli is _run_bridge_cli else bridge(*command))
-    exit_code, result = reply if isinstance(reply, tuple) and len(reply) == 2 else (0, reply)
+    exit_code, result = _delivery_command(bridge, "send", "--session", session_id, *args)
     if type(exit_code) is not int or exit_code not in {0, 1} or not isinstance(result, dict):
         return {}
     return result
+
+
+class KeyTurnedAway(SelectionError):
+    """A key was not written, because the seat has moved on since it was read: it can be read again."""
 
 
 def _send_selection_key(tab, bridge, key, expectations):
@@ -11003,7 +11057,7 @@ def _send_selection_key(tab, bridge, key, expectations):
     if ((result.get("reason") == "submit_unconfirmed" and type(written) is int and written >= 1)
             or (result.get("unverified") is True and type(queued) is int and queued >= 1)):
         return False
-    raise SelectionError("keyNotConfirmed")
+    raise (KeyTurnedAway if _refused_unwritten(result) else SelectionError)("keyNotConfirmed")
 
 
 def _agy_operation(tab, bridge, payload):
@@ -11179,43 +11233,66 @@ def _composer_is_insert(screen):
     return any(line.lstrip().startswith("-- INSERT --") for line in footer)
 
 
+#: Claude Code draws the input line of a new seat before the line under it names the mode: 0.4 s before on
+#: 2026-12-25, longer on a busy PC.
+MODE_DRAWN_SECONDS = 3.0
+#: How long after the mode a letter may be drawn that was typed before it.
+LETTER_DRAWN_SECONDS = 0.3
+
+
 def _ensure_composer_insert(tab, bridge, screen, expectations):
-    before = picker_screen.composer_text(screen["lines"])
-    if not _claude_editor_is_vim(tab) or before is None or _composer_is_insert(screen):
+    def typed(now):  # the sign and the first letter are apart by a no-break space, which the empty line does not have
+        text = picker_screen.composer_text(now["lines"])
+        return None if text is None else text.strip()
+
+    if (not _claude_editor_is_vim(tab) or typed(screen) is None or _composer_is_insert(screen)
+            or claude_composer_holds_draft(screen)):  # put aside first (deliver_to_tab): no "i" lands in a draft
         return screen, expectations
+
+    def look():  # the guards are from before the reading: a key pressed after it turns the next write away
+        _, fresh = _selection_expectations(tab, bridge)
+        return read_claude_input_screen(tab, bridge), fresh
+
+    def wait_until(shown, seconds=1.0):  # any other change says nothing: on a turn the screen changes all the time
+        deadline = time.monotonic() + seconds
+        while True:
+            with contextlib.suppress(BridgeError):  # nor does one reading that failed
+                if shown(read_claude_input_screen(tab, bridge)):
+                    return
+            if time.monotonic() >= deadline:
+                return
+            time.sleep(0.025)
+
     try:
-        _, expectations = _selection_expectations(tab, bridge)
-        screen = read_claude_input_screen(tab, bridge)
+        conversation = _claude_session_id(tab)
+        if conversation is None or find_transcript(conversation) is None:
+            # Nothing was said in it yet: it starts in INSERT. A letter typed before the mode was drawn stayed in
+            # the line, and the first message waited behind it as behind a draft of the PC's (2026-12-25).
+            wait_until(_composer_is_insert, MODE_DRAWN_SECONDS)
+        screen, expectations = look()
         _guard_selection(tab, bridge, screen)
-        before = picker_screen.composer_text(screen["lines"])
-        if before is None:
-            raise SelectionError("composerNotInsert")
+        before = typed(screen)
+        if before is None or claude_composer_holds_draft(screen):
+            raise KeyTurnedAway("composerNotInsert")
         if _composer_is_insert(screen):
             return screen, expectations
         _send_selection_key(tab, bridge, "i", expectations)
-        # Wait for the echo even when the write is confirmed: a single read that
-        # beat the redraw saw no change and refused without removing a literal "i".
-        after = _read_selection_after(tab, bridge, screen, None)[0]
-    except (BridgeError, SelectionError) as exc:
-        raise SelectionError("composerNotInsert") from exc
-    after_text = picker_screen.composer_text(after["lines"])
-    if (after_text is not None and len(after_text) == len(before) + 1
-            and any(after_text[index] == "i"
-                    and after_text[:index] + after_text[index + 1:] == before
-                    for index in range(len(after_text)))):
-        try:
-            _, fresh = _selection_expectations(tab, bridge)
+        wait_until(lambda now: typed(now) != before or _composer_is_insert(now))
+        # A seat that was just opened again may have drawn its mode by itself, and the letter comes only then.
+        wait_until(lambda now: typed(now) != before, LETTER_DRAWN_SECONDS)
+        after, fresh = look()
+        letter = typed(after) == "i"
+        if letter:
+            # The line was in INSERT all along: for some seconds after a paste or a Ctrl+C on the PC a note
+            # ("paste again to expand") stands where the mode is shown (2026-12-23). Take the letter back and go on.
             _send_selection_key(tab, bridge, "backspace", fresh)
-        except (BridgeError, SelectionError) as exc:
-            raise SelectionError("composerNotInsert") from exc
-        raise SelectionError("composerNotInsert")
-    if after_text is None or not _composer_is_insert(after):
+            wait_until(lambda now: typed(now) == before)
+            after, fresh = look()
+    except (BridgeError, SelectionError) as exc:  # a letter whose backspace was turned away is a draft from now on
+        raise (KeyTurnedAway if isinstance(exc, KeyTurnedAway) else SelectionError)("composerNotInsert") from exc
+    if typed(after) != before or not (letter or _composer_is_insert(after)):
         raise SelectionError("composerNotInsert")
     _guard_selection(tab, bridge, after)
-    try:
-        _, fresh = _selection_expectations(tab, bridge)
-    except (BridgeError, SelectionError) as exc:
-        raise SelectionError("composerNotInsert") from exc
     return after, fresh
 
 
@@ -11402,9 +11479,10 @@ def claude_screen_seat_state(payload: Any, expected_session_id: str, *, takes_te
     """idle, working or blocked, from the screen alone.
 
     Working is claimed only when the busy marker is on screen together with
-    an empty input line: what is typed then lands in that line and is read
-    when the turn ends, as it is on the PC. Anything else - a question, a
-    draft left in the line, an unreadable screen - is blocked.
+    the input line: what is typed then lands in that line and is read when the
+    turn ends, as it is on the PC. A draft standing in it is the sender's to
+    deal with (claude_composer_holds_draft). Anything else - a question, an
+    unreadable screen - is blocked.
     """
     if not isinstance(payload, dict) or payload.get("sessionId") != expected_session_id:
         return "blocked"
@@ -11416,7 +11494,8 @@ def claude_screen_seat_state(payload: Any, expected_session_id: str, *, takes_te
         return "blocked"
     if claude_screen_is_idle(payload, expected_session_id):
         return "idle"
-    if CLAUDE_BUSY_SCREEN_RE.search(joined) and _claude_screen_prompt_is_empty(lines):
+    if CLAUDE_BUSY_SCREEN_RE.search(joined) and (
+            _claude_screen_prompt_is_empty(lines) or claude_composer_holds_draft(payload)):
         return "working"
     return "blocked"
 
@@ -11511,9 +11590,9 @@ def seat_state(
               "seatBusy" if state == "blocked" else None)
     if screen_fallback:
         try:
-            screen = bridge(
+            screen = _claude_screen_as_typed(bridge(
                 "read", "--session", terminal_session_id, "--lines", "80"
-            )
+            ), bridge)
         except BridgeError:
             return answer("blocked", expectation_args, "statusUnreadable")
         state = claude_screen_seat_state(screen, terminal_session_id, takes_text=blocks is False)
@@ -11537,7 +11616,72 @@ def delivery_state(
     return state == "idle", expectation_args
 
 
+def _claude_composer(session_id: str, bridge: Callable[..., Any]) -> picker_screen.Composer | None:
+    """The input box of a Claude seat, read from the cells of its terminal. None: that cannot be told."""
+    try:
+        shot = bridge("screen", "--session", session_id)
+        if isinstance(shot, dict) and shot.get("sessionId") == session_id:
+            return picker_screen.composer_cells(shot)
+    except (BridgeError, LookupError, TypeError, ValueError, ArithmeticError, AttributeError):
+        pass
+    return None
+
+
+def _claude_box_rules(lines: list[str]) -> list[int]:
+    """The rows that can be a rule of the input box. One pasted into the line is at least four columns shorter.
+
+    The name of a session (/rename, /branch) stands in the upper one, and a long one leaves nothing of it but the last
+    sign. No message went in then past a guess, a draft of several rows or a closed question (found on 2026-12-24).
+    """
+    def width(line: str) -> int:
+        return sum(2 if unicodedata.east_asian_width(char) in "WF" else 1 for char in line.rstrip())
+
+    rules = [n for n, line in enumerate(lines) if TUI_SEPARATOR_LINE_RE.match(line)
+             or line.endswith(" \u2500") and CLAUDE_PROMPT_LINE_RE.match("".join(lines[n + 1:n + 2]))]
+    return [n for n in rules if width(lines[n]) > width(lines[rules[-1]]) - 4]
+
+
+def _claude_screen_as_typed(payload: Any, bridge: Callable[..., Any]) -> Any:
+    """A `read` answer whose input line holds only what a person typed there, a draft of several rows in one entry.
+
+    When a turn is over Claude Code writes a guess of the next message into the empty line. The first key replaces
+    it, but in this answer of bare letters it looked like a draft left on the PC: every message from the phone was
+    held as seatBusy until somebody typed at the PC (owner report 2026-12-23).
+    """
+    lines = payload.get("lines") if isinstance(payload, dict) else None
+    if (not isinstance(lines, list) or not all(isinstance(line, str) for line in lines)
+            or shell_prompt_visible(payload)):
+        return payload
+    rules = _claude_box_rules(lines)
+    frame = next((pair for pair in reversed([*zip(rules, rules[1:])]) if CLAUDE_PROMPT_LINE_RE.match(lines[pair[0] + 1])
+                  or picker_screen.CUT_RULE_RE.match(lines[pair[0]])), None)
+    if frame is None:  # a choice stands below its question
+        return payload
+    top, end = frame
+    first, *others = lines[top + 1:end] or [""]
+    rule = "\u2500" * len(lines[end].rstrip())  # without the note of what is out of sight
+    if picker_screen.CUT_RULE_RE.match(lines[top]):
+        first = "\u276f \u2026" + first  # the rows above are not shown
+    else:
+        payload = {**payload, "lines": [*lines[:top], rule, *lines[top + 1:]]}  # without the name of the session
+    shown = " ".join([CLAUDE_PROMPT_LINE_RE.sub("", first, count=1), *others]).split()
+    if not shown or not others and " ".join(shown) in CLAUDE_QUEUED_HINT_LINES:
+        return payload
+    composer = _claude_composer(payload.get("sessionId"), bridge)
+    if composer is None or composer.letters != "".join(shown):
+        return payload
+    line = "\u276f" if composer.placeholder else "\n".join([first, *others])
+    return {**payload, "lines": [*lines[:top], rule, line, rule, *lines[end + 1:]]}
+
+
 def read_claude_input_screen(
+    tab: dict[str, Any], bridge: Callable[..., Any]
+) -> dict[str, Any]:
+    """The seat's screen as _claude_screen_as_typed leaves it."""
+    return _claude_screen_as_typed(_read_claude_lines(tab, bridge), bridge)
+
+
+def _read_claude_lines(
     tab: dict[str, Any], bridge: Callable[..., Any]
 ) -> dict[str, Any]:
     terminal_session_id = tab["sessionId"]
@@ -11560,6 +11704,22 @@ def shell_prompt_visible(payload: dict[str, Any]) -> bool:
 CLAUDE_BODY_OR_CHOICE_LINE_RE = re.compile(
     r"^\s*(?:\u276f|\u25cf|\u23bf|\d+[.)](?:\s|$))"
 )
+#: The head of the list of background agents, which Claude Code draws below everything else.
+CLAUDE_AGENTS_RE = re.compile(r"^\s*[\u25cf\u25ef]\s+main\s*$")
+
+
+def _claude_agents_listed(rows: list[str]) -> int:
+    """How many of the filled rows at the foot of a Claude screen list its background agents.
+
+    Three of them pushed the input line out of the rows looked at, and no message went in until one was done
+    (2026-12-23).
+    """
+    for count, row in enumerate(reversed(rows), 1):
+        if TUI_SEPARATOR_LINE_RE.match(row):
+            return 0
+        if CLAUDE_AGENTS_RE.match(row):
+            return count
+    return 0
 
 
 # Claude's hints inside an empty composer while a message is queued (Claude Code 2.1.317
@@ -11573,14 +11733,17 @@ def _claude_current_composer_frame(payload: Any) -> tuple[int, int] | None:
     if (not isinstance(lines, list) or not all(isinstance(line, str) for line in lines)
             or shell_prompt_visible(payload)):
         return None
-    rules = [index for index, line in enumerate(lines) if TUI_SEPARATOR_LINE_RE.match(line)]
+    rules = _claude_box_rules(lines)
     if len(rules) < 2:
         return None
     top, bottom = rules[-2:]
     content = [line for line in lines[top + 1:bottom] if line.strip()]
     following = [line for line in lines[bottom + 1:] if line.strip()]
-    prompt = CLAUDE_PROMPT_LINE_RE.match(content[0]) if content else None
-    if (prompt is None or len(following) > 5
+    prompt = content and (CLAUDE_PROMPT_LINE_RE.match(content[0]) or picker_screen.CUT_RULE_RE.match(lines[top]))
+    if any(CLAUDE_PROMPT_LINE_RE.match(line) for line in following):  # a choice, or an agent picked in the list
+        return None
+    following = following[:len(following) - _claude_agents_listed(following)]
+    if (not prompt or len(following) > 5
             or any(CLAUDE_BODY_OR_CHOICE_LINE_RE.match(line)
                    or CLAUDE_QUESTION_SCREEN_RE.search(line)
                    or TUI_SEPARATOR_LINE_RE.match(line)
@@ -11595,9 +11758,10 @@ def _claude_current_composer_text(payload: Any) -> str | None:
     if frame is None:
         return None
     top, bottom = frame
-    content = [line for line in payload["lines"][top + 1:bottom] if line.strip()]
-    first = CLAUDE_PROMPT_LINE_RE.sub("", content[0], count=1)
-    return "\n".join([first, *content[1:]]).strip()
+    first, *others = [line for line in payload["lines"][top + 1:bottom] if line.strip()]
+    first = ("\u2026" + first if picker_screen.CUT_RULE_RE.match(payload["lines"][top]) else
+             CLAUDE_PROMPT_LINE_RE.sub("", first, count=1))
+    return "\n".join([first, *others]).strip()
 
 
 def _claude_queued_hint(text: str, sent: str, *, prefix: bool = False) -> bool:
@@ -11617,7 +11781,8 @@ def _claude_queued_hint(text: str, sent: str, *, prefix: bool = False) -> bool:
 def _claude_input_line(payload: dict[str, Any]) -> str | None:
     if shell_prompt_visible(payload):
         return None
-    screen_tail = [line for line in payload["lines"] if line.strip()][-TUI_SCREEN_SCAN_LIMIT:]
+    rows = [line for line in payload["lines"] if line.strip()]
+    screen_tail = rows[-TUI_SCREEN_SCAN_LIMIT - _claude_agents_listed(rows):]
     for index in range(len(screen_tail) - 1, -1, -1):
         line = screen_tail[index]
         prompt = CLAUDE_PROMPT_LINE_RE.match(line)
@@ -11656,7 +11821,7 @@ def _idle_attention_answer(
     tab: dict[str, Any], bridge: Callable[..., Any],
     status: Any, screen: dict[str, Any],
 ) -> bool:
-    """An empty Claude composer can answer attention left behind by a closed prompt."""
+    """A Claude composer, empty or with a draft to put aside, can answer attention left behind by a closed prompt."""
     sessions = status.get("sessions") if isinstance(status, dict) else None
     if not isinstance(sessions, list) or len(sessions) != 1:
         return False
@@ -11668,12 +11833,12 @@ def _idle_attention_answer(
         return False
     if _seat_blocks_send(entry):
         return False  # the question is open, whether or not its choices are drawn yet
-    attention = view.get("attention")
+    attention, composer = view.get("attention"), _claude_current_composer_text(screen)
     if (not isinstance(attention, dict) or attention.get("kind") not in {"input", "approval"}
             or not isinstance(attention.get("attention_id"), str)
-            or not isinstance(screen, dict) or screen.get("sessionId") != tab["sessionId"]
-            or _claude_current_composer_text(screen) != ""
-            or picker_screen.is_working(screen["lines"])):
+            or composer is None or screen.get("sessionId") != tab["sessionId"]
+            or picker_screen.is_working(screen["lines"])
+            or composer and _draft_to_put_aside(tab, bridge, screen) is None):
         return False
     try:
         ask, picker = _screen_selection(tab, bridge, screen, strict=True)
@@ -11695,6 +11860,13 @@ def reservation_delivery_gate(
     tab: dict[str, Any], bridge: Callable[..., Any],
 ) -> tuple[bool, list[str], dict[str, Any] | None, str | None, bool]:
     """Return readiness, guards, screen, wait reason, and staged-answer mode."""
+    answer = _reservation_gate_now(tab, bridge)
+    return _reservation_gate_now(tab, bridge) if _redraw_claude_screen(tab, bridge, answer[3], answer[2]) else answer
+
+
+def _reservation_gate_now(
+    tab: dict[str, Any], bridge: Callable[..., Any],
+) -> tuple[bool, list[str], dict[str, Any] | None, str | None, bool]:
     # Fetch before seat_state so its stale-feed fallback cannot hide a
     # sessionStateUnavailable error from the worker's stale-tab recovery.
     status = bridge("status", "--session", tab["sessionId"])
@@ -11729,7 +11901,8 @@ def reservation_delivery_gate(
         reason = "seatNotRunning" if shell_prompt_visible(screen) else "statusUnreadable"
         return False, expectations, screen, reason, False
     if claude_composer_holds_draft(screen):
-        return False, expectations, screen, "seatBusy", False
+        ready = _draft_to_put_aside(tab, bridge, screen) is not None  # deliver_to_tab does it
+        return ready, expectations, screen, None if ready else "seatBusy", False
     # `Try "..."` in a new seat is Claude's example, unless somebody typed those words: the cursor stands before an
     # example and after a draft. mycmux counts every write into the terminal, so a seat nobody has written to is at 0,
     # but an answer to the trust question counts too, and so does what the terminal itself replies once it is shown.
@@ -11792,6 +11965,263 @@ def claude_composer_holds_draft(screen: dict[str, Any]) -> bool:
     return not claude_fresh_suggestion(screen["lines"], composer)
 
 
+#: What Claude Code does on these two keys (its interactive-mode page, and tried on 2.1.357 on 2026-12-23, on a
+#: turn and between turns). Ctrl+S puts the draft aside, and brings one back into an empty line. Claude Code brings
+#: it back by itself along with the next message, except one that opens with "/".
+#: Ctrl+L paints the whole screen again and leaves the draft and the conversation as they are.
+CLAUDE_STASH_KEY = "\x13"
+CLAUDE_REDRAW_KEY = "\x0c"
+#: How long the effect of one of them may take to show.
+CLAUDE_KEY_SECONDS = 2.0
+CLAUDE_KEY_POLL_SECONDS = 0.05
+#: A draft is put aside once nobody has typed for this long: what is typed next would be torn from it.
+DRAFT_QUIET_SECONDS = 1.5
+#: Once nobody has written to a seat for this long, what was written before has done its work. A little less than
+#: the time between two passes of the worker.
+SEAT_SETTLED_SECONDS = 8.0
+#: But a draft leaves when Claude Code reads the key and comes back when it reads the message, and a seat that stands
+#: still was seen to do that after 42 s: what is typed until then goes out behind the draft.
+DRAFT_RETURN_SECONDS = 120.0
+#: How long the server remembers a draft it put aside, and one that Ctrl+S did not move.
+DRAFT_MEMORY_SECONDS = 3600.0
+#: When a seat was last asked to paint its screen again. Once in this time is enough: what one does not bring back,
+#: the next does not either.
+CLAUDE_REDRAW_INTERVAL_SECONDS = 60.0
+_CLAUDE_REDRAWS: dict[str, float] = {}
+#: The guards a seat was last read with, and since when nobody has written to it as far as those can tell.
+_SEATS_QUIET: dict[str, tuple[list[str], float]] = {}
+
+
+class _DraftAside(NamedTuple):
+    """A draft put aside for a message of ours: Claude Code has it, the server sees to it that it comes back."""
+
+    tab: dict[str, Any]
+    letters: str
+    #: What is written to the seat is counted from these: from the last Ctrl+S for it, from right after that once it
+    #: was seen to work ("aside"), and then from the last message.
+    guards: list[str]
+    state: str  #: "aside" once that was seen. "leaving", "returning": what does it is written, and has not shown yet.
+    since: float
+
+
+#: By terminal session.
+_DRAFTS_ASIDE: dict[str, _DraftAside] = {}
+#: Drafts that stayed in the line after Ctrl+S (the key can be bound to something else), and when that was seen.
+_DRAFTS_THAT_STAY: dict[str, tuple[str, float]] = {}
+
+
+def _writes_since(before: list[str], now: list[str]) -> int | None:
+    """How often somebody wrote to a seat between two readings of its guards. None: they cannot be compared."""
+    first, last = (dict(zip(guards[::2], guards[1::2])) for guards in (before, now))
+    if len(before) != 8 or len(now) != 8 or first["--expect-epoch"] != last["--expect-epoch"]:
+        return None
+    return int(last["--expect-input-revision"]) - int(first["--expect-input-revision"])
+
+
+def _quiet_seconds(session_id: str, guards: list[str]) -> float:
+    """For how long nobody is known to have written to this seat."""
+    now = time.monotonic()
+    before, since = _SEATS_QUIET.get(session_id, ([], now))
+    if _writes_since(before, guards) != 0:
+        since = now
+    _SEATS_QUIET[session_id] = guards, since
+    return now - since
+
+
+def _press_claude_key(tab: dict[str, Any], bridge: Callable[..., Any], key: str, guards: list[str]) -> bool:
+    """False: mycmux turned it away before it was written."""
+    _CLAUDE_KEY_SEATS.add(tab["sessionId"])
+    return not _refused_unwritten(_guarded_bridge_reply(bridge, tab["sessionId"], f"--text={key}", *guards))
+
+
+def _after_claude_key(
+    tab: dict[str, Any], bridge: Callable[..., Any], expectations: list[str],
+    done: Callable[[], bool],
+) -> tuple[dict[str, Any], list[str]] | None:
+    """The screen once the seat shows what the key just written does, and the guards of the next write.
+
+    None: it did not show in time, or somebody else wrote to the seat after the key.
+    """
+    deadline = time.monotonic() + CLAUDE_KEY_SECONDS
+    while True:
+        # The guards are from before the seat is looked at, so a key pressed after that turns the next write away.
+        _, fresh = _selection_expectations(tab, bridge)
+        written = _writes_since(expectations, fresh)
+        if written == 1 and done():
+            return read_claude_input_screen(tab, bridge), fresh
+        if written not in {0, 1} or time.monotonic() >= deadline:
+            return None
+        time.sleep(CLAUDE_KEY_POLL_SECONDS)
+
+
+def _draft_noticed_aside(screen: dict[str, Any]) -> bool:
+    """Whether the row above the input line of a `read` answer says that a draft waits behind Ctrl+S."""
+    top, _ = _claude_current_composer_frame(screen) or (0, 0)
+    above = "".join(screen["lines"][max(0, top - 1):top])  # the end of an answer, when there is nothing to note
+    return "draft stashed" in [note.strip().lower() for note in above.split("\u00b7")]
+
+
+def _draft_to_put_aside(tab: dict[str, Any], bridge: Callable[..., Any], screen: dict[str, Any]) -> str | None:
+    """The letters of the draft in the input line, if Ctrl+S may be pressed on it.
+
+    Claude Code keeps one draft aside. A second Ctrl+S would replace it, and the first would be lost.
+    """
+    composer = _claude_composer(tab["sessionId"], bridge)
+    if composer is None or not composer.typed or composer.stashed is not False or _draft_noticed_aside(screen):
+        return None
+    stays, since = _DRAFTS_THAT_STAY.get(tab["sessionId"], (None, 0.0))
+    if stays == composer.letters and time.monotonic() - since < DRAFT_MEMORY_SECONDS:
+        return None
+    return composer.letters
+
+
+def _draft_is_aside(composer: picker_screen.Composer | None) -> bool:
+    """Whether the input line is empty and a draft waits behind Ctrl+S."""
+    return composer is not None and composer.stashed is True and not composer.typed
+
+
+def _put_draft_aside(
+    tab: dict[str, Any], bridge: Callable[..., Any], expectations: list[str], screen: dict[str, Any],
+) -> tuple[dict[str, Any], list[str], str] | None:
+    """Empty the input line of a draft typed on the PC, for the time one message from the phone takes.
+
+    Sent into the line as it was, the message would go out joined to the draft; waiting for somebody to clear the
+    line held it for as long as nobody was at the PC. Returns the screen, the guards of the next write and the
+    letters of the draft. None: the seat has to be read again, and nothing of the message was written.
+    """
+    session_id = tab["sessionId"]
+    try:
+        time.sleep(max(0.0, DRAFT_QUIET_SECONDS - _quiet_seconds(session_id, expectations)))
+        _, guards = _selection_expectations(tab, bridge)
+        draft = _draft_to_put_aside(tab, bridge, screen)
+        if draft is None or _writes_since(expectations, guards) != 0:
+            return None
+        aside = _DRAFTS_ASIDE[session_id] = _DraftAside(tab, draft, guards, "leaving", time.monotonic())
+        if not _press_claude_key(tab, bridge, CLAUDE_STASH_KEY, guards):
+            del _DRAFTS_ASIDE[session_id]
+            return None
+        emptied = _after_claude_key(
+            tab, bridge, guards, lambda: _draft_is_aside(_claude_composer(session_id, bridge)))
+        if emptied is None:
+            return None  # _bring_draft_back finds out what became of it
+        _DRAFTS_ASIDE[session_id] = aside._replace(state="aside", guards=emptied[1])
+        return (*emptied, draft)
+    except (BridgeError, SelectionError) as exc:
+        _log_server_error(f"bridge_draft_aside {type(exc).__name__}: {getattr(exc, 'detail', exc)}")
+        return None
+
+
+def _draft_is_moving(session_id: str, guards: list[str]) -> bool:
+    """Whether the draft may still come back into the line, or leave it. A message written now could go out with it."""
+    aside = _DRAFTS_ASIDE.get(session_id)
+    return (aside is not None and aside.state != "aside"
+            and _quiet_seconds(session_id, guards) < DRAFT_RETURN_SECONDS)
+
+
+def _bring_draft_back(tab: dict[str, Any], bridge: Callable[..., Any], *, press: bool = True) -> None:
+    """Bring the draft put aside for a message back into the input line, if that is sure to do no harm.
+
+    Claude Code does it along with the message, but not for a draft that opens with "/", and not when the message was
+    turned away: one more Ctrl+S does it then. That key puts aside whatever stands in the line when it gets there, and
+    the draft is gone if that is something else. So it is pressed right away only while the Ctrl+S that put the draft
+    aside is the last thing written to the seat, and later on, by the worker, once nobody has written for a while.
+    A seat that stood still when the draft was put aside says only later that one waits.
+    `press` False: only find out what became of the draft.
+    """
+    session_id = tab["sessionId"]
+    aside = _DRAFTS_ASIDE.get(session_id)
+    if aside is None:
+        return
+    try:
+        if time.monotonic() - aside.since > DRAFT_MEMORY_SECONDS:
+            del _DRAFTS_ASIDE[session_id]  # the seat says "draft stashed", and Ctrl+S on the PC brings it back
+            return
+        _, guards = _selection_expectations(tab, bridge)
+        composer, quiet = _claude_composer(session_id, bridge), _quiet_seconds(session_id, guards)
+        written = _writes_since(aside.guards, guards)
+        untouched = written == (0 if aside.state == "aside" else 1)
+        if composer is None:
+            return  # a question covers the line
+        if aside.state == "leaving" and composer.stashed is True and (untouched or quiet >= SEAT_SETTLED_SECONDS):
+            aside, untouched = aside._replace(state="aside", guards=guards), True
+            _DRAFTS_ASIDE[session_id] = aside
+        if composer.stashed is False and (quiet >= DRAFT_RETURN_SECONDS or aside.state != "leaving"):
+            del _DRAFTS_ASIDE[session_id]  # it is back, or never left
+            if aside.state == "leaving" and untouched and composer.letters == aside.letters:
+                _DRAFTS_THAT_STAY[session_id] = aside.letters, time.monotonic()
+        elif press and _draft_is_aside(composer) and (
+                quiet >= DRAFT_RETURN_SECONDS or aside.state == "aside" and (
+                    untouched or written == 2 and quiet >= SEAT_SETTLED_SECONDS)):  # 2: a message, and its Enter
+            _DRAFTS_ASIDE[session_id] = aside._replace(guards=guards, state="returning")
+            if not _press_claude_key(tab, bridge, CLAUDE_STASH_KEY, guards):
+                _DRAFTS_ASIDE[session_id] = aside
+            elif _after_claude_key(tab, bridge, guards, lambda: (
+                    (now := _claude_composer(session_id, bridge)) is not None and now.stashed is False)) is not None:
+                del _DRAFTS_ASIDE[session_id]
+        elif aside.state == "aside" and not untouched and not aside.letters.startswith("/"):
+            _DRAFTS_ASIDE[session_id] = aside._replace(state="returning")  # once Claude Code reads the message
+    except Exception as exc:  # what became of the message is known by now, and is what the phone has to hear
+        if isinstance(exc, SelectionError):
+            _DRAFTS_ASIDE.pop(session_id, None)  # the seat was closed
+        _log_server_error(f"bridge_draft_back {type(exc).__name__}: {getattr(exc, 'detail', exc)}")
+
+
+def _claude_runs(tab: dict[str, Any], snapshot: Any) -> bool:
+    """Whether the process of this seat is Claude Code and still runs. Without its input line the screen of a shell,
+    or of whatever was started there since, looks the same. Windows knows at once."""
+    process = agy_binding.process_for(snapshot, tab["sessionId"])
+    found = process_args.running(process.pid, process.started // 1000) if process is not None else None
+    return found is not None and found[0] == "claude"
+
+
+def _redraw_claude_screen(
+    tab: dict[str, Any], bridge: Callable[..., Any], reason: str | None, screen: dict[str, Any] | None,
+) -> bool:
+    """Bring back an input line missing from mycmux's copy of the screen. True: the seat can be read again.
+
+    mycmux makes the screen of a tab in the background from the last 256 KB its terminal printed. Behind a long turn
+    the rows painted before that are not in it, the input line among them, until Claude Code paints them again. A
+    seat waiting for its next message does not, and messages to it stayed held as statusUnreadable (2026-12-23).
+    `screen` has a copy of its own. Where either of the two lacks a part of the box, a guess is held as a draft.
+    `reason` and `screen`: why a message is held, and what was read for it.
+    """
+    session_id = tab["sessionId"]
+    if reason == "seatBusy" and screen is not None and claude_composer_holds_draft(screen):
+        composer = _claude_composer(session_id, bridge)
+        if composer is not None and composer.typed:  # a draft, but a busy screen may have been caught half painted
+            return _draft_to_put_aside(tab, bridge, screen) is not None
+    elif reason != "statusUnreadable":
+        return False
+
+    def line_is_known(screen: dict[str, Any]) -> bool:
+        return (claude_input_line_visible(screen) and (composer := _claude_composer(session_id, bridge)) is not None
+                and composer.typed == claude_composer_holds_draft(screen))
+
+    try:
+        snapshot, expectations = _selection_expectations(tab, bridge)
+        entry = snapshot["sessions"][0]
+        attention = entry["view"].get("attention")
+        screen = read_claude_input_screen(tab, bridge)
+        if line_is_known(screen):
+            return True  # the reading before this one caught a busy screen half painted
+        since = time.monotonic() - _CLAUDE_REDRAWS.get(session_id, float("-inf"))
+        if (since < CLAUDE_REDRAW_INTERVAL_SECONDS or len(expectations) != 8 or entry.get("ui_state") == "waiting"
+                or isinstance(attention, dict) and attention.get("kind") not in {None, "none", "done"}
+                or not _claude_runs(tab, snapshot)):
+            return False
+        _guard_selection(tab, bridge, screen)
+        # A question or a page over the input line hides the cursor. In a line only missing from the copy it stands.
+        cursor = _screen_cursor(session_id, bridge)
+        if (cursor is None or cursor[0] < EMPTY_INPUT_COLUMN
+                or not _press_claude_key(tab, bridge, CLAUDE_REDRAW_KEY, expectations)):
+            return False
+        _CLAUDE_REDRAWS[session_id] = time.monotonic()
+        return _after_claude_key(tab, bridge, expectations, lambda: line_is_known(
+            read_claude_input_screen(tab, bridge))) is not None
+    except (BridgeError, SelectionError):
+        return False
+
+
 def _delivery_screen_check(
     payload: Any,
     text: str,
@@ -11813,6 +12243,8 @@ def _delivery_screen_check(
         draft = _claude_current_composer_text(payload)
         if draft == "" or draft is not None and _claude_queued_hint(draft, text):
             return True, None
+        if _composer_holds_send(draft, text):  # an image or a long text does not read there as it was sent
+            return False, "sent text remains in the input prompt"
         current_line = _claude_input_line(payload) or ""
         if not current_line and not shell_prompt_visible(payload):
             for line in reversed(screen_tail):
@@ -11921,11 +12353,32 @@ def _delivered_selection(tab, bridge, screen, *, agent: str | None = None):
     return "dialog"
 
 
-def _delivery_command(bridge: Callable[..., Any], *command: str) -> tuple[Any, Any]:
-    source = _socket_source(bridge)
-    reply = (_run_bridge_cli(*command, include_exit=True)
-             if source is not None and source.cli is _run_bridge_cli else bridge(*command))
-    return reply if isinstance(reply, tuple) and len(reply) == 2 else (0, reply)
+def _press_enter_turned_away(
+    tab: dict[str, Any], text: str, bridge: Callable[..., Any], typed: list[str],
+) -> dict[str, Any] | str:
+    """Press the Enter that mycmux turned away once the message was in the line, the seat having moved on.
+
+    Only while the line holds this message and nothing covers it: it reads so, or nobody else has written since. Claude
+    Code asks nothing until the line is empty (2.1.339), so this Enter answers no question, and to wait for the answer
+    to one would hold up both.
+    Left there the message is in the way of every later one (as ReservationService._agy_enter).
+    Returns the answer of mycmux, or as deliver_to_tab does why it was not pressed.
+    """
+    for _ in range(SEND_STALE_RETRIES + 1):
+        try:  # before the line is looked at: whatever is written to the seat after that turns the Enter away
+            written = _writes_since(typed, guards := _selection_expectations(tab, bridge)[1])
+        except SelectionError:
+            return "enter delivery was not confirmed"  # the seat was closed
+        except BridgeError:
+            written = None
+        composer = _claude_composer(tab["sessionId"], bridge)
+        if (written is not None and composer is not None and composer.typed
+                and (written == 1 or _composer_holds_send(composer.letters, text))):
+            reply = _guarded_bridge_reply(bridge, tab["sessionId"], "--key", "enter", *guards)
+            if not _refused_unwritten(reply):
+                return reply
+        time.sleep(SEND_STALE_RETRY_PAUSE_SECONDS)
+    return ENTER_TURNED_AWAY
 
 
 ATTENTION_RECHECK_SECONDS = 1.0
@@ -11936,7 +12389,7 @@ def _prepare_attention_enter(
     tab: dict[str, Any], text: str, body: str, bridge: Callable[..., Any],
     expectations: list[str],
 ) -> tuple[list[str] | None, str | None]:
-    """Write the body once, then prove that Enter still targets that draft."""
+    """Write the body once, then prove that Enter still targets that draft. ENTER_TURNED_AWAY: that is not proven."""
     original = dict(zip(expectations[::2], expectations[1::2]))
     required = {"--expect-epoch", "--expect-attention-id", "--expect-revision",
                 "--expect-input-revision"}
@@ -11948,7 +12401,9 @@ def _prepare_attention_enter(
         exit_code, written = _delivery_command(
             bridge, "send", "--session", tab["sessionId"], f"--text={body}", *expectations)
     except BridgeError:
-        return None, "enter delivery was not confirmed"
+        return None, ENTER_TURNED_AWAY  # it may be in the line
+    if isinstance(written, dict) and _refused_unwritten(written):
+        return None, GUARD_STALE_DELIVERY
     if (type(exit_code) is not int or exit_code != 0 or not isinstance(written, dict)
             or written.get("ok") is False or written.get("sent") is False
             or written.get("textWritten") is False
@@ -11956,14 +12411,16 @@ def _prepare_attention_enter(
                     or (type(written.get("queuedBytes")) is int and written["queuedBytes"] > 0))):
         return None, "enter delivery was not confirmed"
     original_revision = int(original["--expect-input-revision"])
-    sent = re.sub(r"\s+", "", text)
+    sent = "".join(text.split())
     # ponytail: bound polling; in-flight reads retain the socket 10s / CLI 12s timeout.
     deadline = time.monotonic() + ATTENTION_RECHECK_SECONDS
     while time.monotonic() < deadline:
         try:
             status, fresh = _selection_expectations(tab, bridge)
-        except (BridgeError, SelectionError):
-            return None, "sent text remains in the input prompt"
+        except SelectionError:
+            return None, "enter delivery was not confirmed"  # the seat was closed
+        except BridgeError:
+            return None, ENTER_TURNED_AWAY
         revision = status["sessions"][0].get("input_revision")
         current = dict(zip(fresh[::2], fresh[1::2]))
         if (not required.issubset(current) or type(revision) is not int
@@ -11971,29 +12428,23 @@ def _prepare_attention_enter(
                        ("--expect-epoch", "--expect-attention-id", "--expect-revision"))
                 or _seat_blocks_send(status["sessions"][0])
                 or revision < original_revision or revision > original_revision + 1):
-            return None, "sent text remains in the input prompt"
+            return None, ENTER_TURNED_AWAY
         if time.monotonic() >= deadline:
             break
         if revision == original_revision + 1:
             try:
-                # Only a matching draft may be hidden from selection parsing.
-                screen = read_claude_input_screen(tab, bridge)
-                draft = _claude_current_composer_text(screen)
-                seen = re.sub(r"\s+", "", draft) if draft is not None else ""
-                matches = draft is not None and (
-                    "[Pasted text" in draft or bool(seen) and (seen in sent or sent in seen))
-                selection_screen = screen
-                if matches:
-                    frame = _claude_current_composer_frame(screen)
-                    if frame is None:
-                        matches = False
-                    else:
-                        top, bottom = frame
-                        selection_screen = {**screen, "lines": [
-                            *screen["lines"][:top + 1], "\u276f", *screen["lines"][bottom:]]}
-                _guard_selection(tab, bridge, selection_screen, strict=True)
+                screen = _read_claude_lines(tab, bridge)
+                draft = _claude_current_composer_text(screen) or ""
+                seen = "".join(draft.split())
+                # Nobody else wrote since: a part of the message will do, or words that Claude Code puts behind it.
+                matches = bool(seen) and ("[Pastedtext" in seen or seen in sent or seen.startswith(sent)
+                                          or _composer_holds_send(draft, text))
+                if matches:  # only a matching draft may be hidden from selection parsing
+                    top, bottom = _claude_current_composer_frame(screen)
+                    screen = {**screen, "lines": [*screen["lines"][:top + 1], "\u276f", *screen["lines"][bottom:]]}
+                _guard_selection(tab, bridge, screen, strict=True)
             except SelectionError:
-                return None, "sent text remains in the input prompt"
+                return None, ENTER_TURNED_AWAY
             except BridgeError:
                 pass  # Unreadable or unparsed screens can recover within the budget.
             else:
@@ -12002,7 +12453,7 @@ def _prepare_attention_enter(
         remaining = deadline - time.monotonic()
         if remaining > 0:
             time.sleep(min(ATTENTION_RECHECK_INTERVAL, remaining))
-    return None, "sent text remains in the input prompt"
+    return None, ENTER_TURNED_AWAY
 
 
 def _log_claude_default_guard(entry: dict[str, Any]) -> None:
@@ -12035,6 +12486,7 @@ def deliver_to_tab(
     input_screen: dict[str, Any] | None = None,
     answer_attention: bool = False,
     guard_default: bool = False,
+    kept_draft: str | None = None,
 ) -> tuple[bool, str | None, Any]:
     terminal_session_id, watch = tab["sessionId"], None
     try:
@@ -12044,8 +12496,27 @@ def deliver_to_tab(
                 return False, "target is not idle", None
         if input_screen is not None:
             _guard_selection(tab, bridge, input_screen)
-            input_screen, expectation_args = _ensure_composer_insert(
-                tab, bridge, input_screen, expectation_args)
+            known = _DRAFTS_ASIDE.get(terminal_session_id)
+            _bring_draft_back(tab, bridge, press=False)
+            if (_DRAFTS_ASIDE.get(terminal_session_id) is not known  # and input_screen may be from before that
+                    or _draft_is_moving(terminal_session_id, expectation_args)):
+                return False, GUARD_STALE_DELIVERY, None  # nothing of the message was written
+            if _claude_input_line(input_screen) is None or claude_composer_holds_draft(input_screen):
+                aside = _put_draft_aside(tab, bridge, expectation_args, input_screen)
+                if aside is None:
+                    return False, GUARD_STALE_DELIVERY, None
+                emptied, fresh, draft = aside
+                try:
+                    return deliver_to_tab(tab, text, bridge, fresh, screen_check, bracketed_paste, emptied,
+                                          answer_attention, guard_default, draft)
+                finally:
+                    _bring_draft_back(tab, bridge)
+            _DRAFTS_THAT_STAY.pop(terminal_session_id, None)  # the line is empty: it did leave, only late
+            try:
+                input_screen, expectation_args = _ensure_composer_insert(
+                    tab, bridge, input_screen, expectation_args)
+            except KeyTurnedAway:
+                return False, GUARD_STALE_DELIVERY, None
         body = f"\x1b[200~{text}\x1b[201~" if bracketed_paste else text
         if answer_attention:
             fresh, reason = _prepare_attention_enter(tab, text, body, bridge, expectation_args)
@@ -12061,7 +12532,22 @@ def deliver_to_tab(
                        *submit_args, *expectation_args)
             if guard_default:
                 watch = _keep_pc_default(text, _CLAUDE_CODEX_SETTINGS if tab_app_kind(tab) == "claude-codex" else None)
-        exit_code, confirmation = _delivery_command(bridge, *command)
+        try:
+            exit_code, confirmation = _delivery_command(bridge, *command)
+        except BridgeError as exc:
+            if exc.detail != "bridgeBusy":
+                raise
+            # Too many calls at once: the CLI that writes was never started.
+            claude_default_guard.end(watch)
+            return False, ENTER_TURNED_AWAY if answer_attention else GUARD_STALE_DELIVERY, None
+        if answer_attention and isinstance(confirmation, dict) and _refused_unwritten(confirmation):
+            return False, ENTER_TURNED_AWAY, None  # the body is in the line: never GUARD_STALE_DELIVERY
+        if (input_screen is not None and not answer_attention and isinstance(confirmation, dict)
+                and confirmation.get("textWritten") is True and confirmation.get("enterWritten") is False):
+            _log_server_error(f"bridge_delivery enter reason={confirmation.get('reason')}")
+            confirmation = _press_enter_turned_away(tab, text, bridge, expectation_args)
+            if isinstance(confirmation, str):
+                return False, confirmation, None
     except BridgeError as exc:
         _log_server_error(f"bridge_delivery {exc.detail}")
         return False, "bridgeUnavailable", None
@@ -12073,9 +12559,7 @@ def deliver_to_tab(
     # An already written Enter permits only screen rechecks, never another send.
     enter_written = (confirmation.get("enterWritten") is True
                      and confirmation.get("confirmed") is not True)
-    if not answer_attention and _refused_unwritten(confirmation):
-        # Never on the answer path: _prepare_attention_enter already wrote the body,
-        # and only the bare Enter was refused (review 2026-12-12 #1).
+    if _refused_unwritten(confirmation):
         # mycmux refused before writing anything: the seat moved on between our
         # read and the write. Nothing reached the input line, so a fresh read may
         # send again (2026-12-12: a seat on a turn or just started refused often).
@@ -12084,6 +12568,9 @@ def deliver_to_tab(
         return False, GUARD_STALE_DELIVERY, None
     if not (confirmed or enter_written):
         return False, "enter delivery was not confirmed", None
+    known = _DRAFTS_ASIDE.get(terminal_session_id)
+    if known is not None:
+        _DRAFTS_ASIDE[terminal_session_id] = known._replace(guards=expectation_args)
     last_read = None
     reason = "screen delivery check did not complete"
     for attempt in range(3):
@@ -12095,6 +12582,10 @@ def deliver_to_tab(
             _log_server_error(f"bridge_delivery_check {exc.detail}")
             reason = "bridgeUnavailable"
             continue
+        if kept_draft is not None:
+            composer = _claude_composer(terminal_session_id, bridge)
+            if composer is not None and composer.letters == kept_draft and composer.stashed is False:
+                return True, None, last_read  # Claude Code has the message, and put the draft back
         delivered, reason = screen_check(last_read, text)
         if answer_attention:
             draft = _claude_current_composer_text(last_read)
@@ -12123,15 +12614,21 @@ def _parse_timestamp(value: Any) -> float | None:
 
 #: Claude writes a pasted image path as "[Image #1]" and keeps the path in an
 #: "[Image: source: ...]" block; a phone send carries the path on its own line.
-CLAUDE_IMAGE_TOKEN_RE = re.compile(r"\[Image(?: #\d+|: source: [^\]\n]*)\]")
+CLAUDE_IMAGE_TOKEN_RE = re.compile(r"\[Image(?: ?#\d+|: source: [^\]\n]*)\]")
+#: What the transcript puts around a message of several lines (2.1.357), as it does around anything pasted.
+CLAUDE_PASTED_CONTENT_RE = re.compile(r"</?pasted_content\b[^>]*>")
 SENT_IMAGE_PATH_LINE_RE = re.compile(
     r"^\s*(?:[A-Za-z]:[\\/]|/)\S.*\.(?:png|jpe?g|gif|webp|heic|heif)\s*$", re.IGNORECASE)
 
 
+def _without_image_paths(text: str) -> str:
+    return "\n".join(line for line in text.split("\n") if not SENT_IMAGE_PATH_LINE_RE.match(line))
+
+
 def sent_text_key(text: str) -> str:
     """The words of a send with image paths, image tokens and spacing taken out."""
-    kept = [line for line in str(text).split("\n") if not SENT_IMAGE_PATH_LINE_RE.match(line)]
-    return "".join(CLAUDE_IMAGE_TOKEN_RE.sub(" ", "\n".join(kept)).split())
+    bare = _without_image_paths(CLAUDE_PASTED_CONTENT_RE.sub("", str(text)))
+    return unicodedata.normalize("NFC", "".join(CLAUDE_IMAGE_TOKEN_RE.sub(" ", bare).split()))
 
 
 def claude_transcript_mark(claude_session_id: str | None) -> dict[str, Any]:
@@ -12173,8 +12670,11 @@ def _transcript_sent_candidates(record: dict[str, Any]) -> list[tuple[str, bool]
     return [(text, image)]
 
 
-#: Claude collapses a long paste in its input line to this placeholder.
-CLAUDE_PASTED_PLACEHOLDER_RE = re.compile(r"^\[Pasted text #\d+(?: \+\d+ lines?)?\]$")
+#: Claude collapses a long paste in its input line to this placeholder (as sent_text_key leaves it): one of four rows
+#: or more, or of more than 800 letters. It counts the line breaks, once images are taken out (2.1.357).
+CLAUDE_PASTED_PLACEHOLDER_RE = re.compile(r"\[Pastedtext#\d+(?:\+(\d+)lines?)?\]")
+#: What emoji are made of. A terminal may draw only the first part of one, so these are not compared.
+_EMOJI_PARTS = frozenset({"So", "Sk", "Cf", "Mn", "Me"})
 
 
 def claude_sent_evidence(claude_session_id: str | None, mark: dict[str, Any], text: str,
@@ -12219,11 +12719,20 @@ def claude_sent_evidence(claude_session_id: str | None, mark: dict[str, Any], te
 
 
 def _composer_holds_send(draft: str | None, text: str) -> bool:
-    """The input line shows this send itself, not a suggestion or anything else."""
+    """The input line shows this send itself, or the end of it, not a suggestion or anything else."""
     if not draft or _claude_queued_hint(draft, text):
         return False
-    return sent_text_key(draft) == sent_text_key(text) or bool(
-        CLAUDE_PASTED_PLACEHOLDER_RE.fullmatch(draft.strip()))
+    shown, sent = sent_text_key(draft), sent_text_key(text)
+    pasted, breaks = CLAUDE_PASTED_PLACEHOLDER_RE.fullmatch(shown), text.count("\n")
+    if shown == sent or "".join(draft.split()) == "".join(text.split()):
+        return True
+    if pasted is not None and (breaks > 2 or len(text) > 500):
+        return int(pasted[1] or 0) in {breaks, _without_image_paths(text).strip().count("\n")}
+    words, wanted = ("".join(char for char in key if unicodedata.category(char) not in _EMOJI_PARTS)
+                     for key in (shown.removeprefix("\u2026"), sent))
+    if not words:
+        return not wanted and shown[:1] == sent[:1]  # nothing but emoji
+    return words == wanted or shown.startswith("\u2026") and wanted.endswith(words)
 
 
 def _public_reservation(record: dict[str, Any]) -> dict[str, Any]:
@@ -12259,6 +12768,9 @@ class ReservationService:
         self._session_locks: dict[str, threading.Lock] = {}
         self._terminal_send_times: dict[str, float] = {}
         self._stop = threading.Event()
+        #: Cuts the worker's rest short: a message was kept for a seat that is starting, or written and not yet seen
+        #: in the conversation, or the server stops.
+        self._wake = threading.Event()
         self._inflight: set[str] = set()
         #: Antigravity seat -> (process, the conversation a message from here opened in it).
         self._agy_opened: dict[str, tuple[str, str]] = {}
@@ -12445,7 +12957,28 @@ class ReservationService:
             except OSError:
                 self._records.pop()
                 raise
+        if self._seat_starts(record):
+            self._wake.set()
         return dict(record)
+
+    def _keep(self, session_id: str, text: str, reason: str) -> dict[str, Any]:
+        """Keep a message for a Claude seat. One without a record of its conversation yet is still starting."""
+        record = self.reserve(session_id, text, reserve_reason=reason, starting=find_transcript(session_id) is None)
+        return {"result": "reserved", "id": record["id"], "seat": "busy", "reason": reason}
+
+    def _starting(self) -> set[Any]:
+        """The seats still on their way up that a message waits for."""
+        with self._lock:
+            return {row.get("sessionId") for row in self._records
+                    if row.get("status") == "pending" and self._seat_starts(row)}
+
+    @staticmethod
+    def _seat_starts(row: dict[str, Any]) -> bool:
+        # An agy message is known by its reason: marked "starting" it would also go to another agy that is started
+        # there a minute later (_started_after).
+        return (bool(row.get("launchAgent") or row.get("starting")
+                     or row.get("agent") == "agy" and row.get("reserveReason") == "seatStarting")
+                and (_parse_timestamp(row.get("createdAt")) or 0) > time.time() - LAUNCH_START_SECONDS)
 
     def resolve_reservation_target(self, session_id, bridge, launch_kinds_by_tab=None):
         records = self.list_for_session(session_id)
@@ -12483,36 +13016,41 @@ class ReservationService:
         elif isinstance(session_id, str):
             self.resolve_reservation_target(session_id, bridge)
         # The bridge lookup ran outside the lock. Cancel only the row we checked.
-        return self.cancel(reservation_id, expected_record=record)
+        return self.cancel(reservation_id, expected_record=record, wait_seconds=CANCEL_WAIT_SECONDS)
 
-    def cancel(self, reservation_id: str, *, expected_record: dict[str, Any] | None = None) -> str:
-        with self._lock:
-            for record in self._records:
-                if record.get("id") != reservation_id:
-                    continue
-                if expected_record is not None and record is not expected_record:
+    def cancel(self, reservation_id: str, *, expected_record: dict[str, Any] | None = None,
+               wait_seconds: float = 0.0) -> str:
+        until = time.monotonic() + wait_seconds
+        while True:
+            with self._lock:
+                record = next((row for row in self._records if row.get("id") == reservation_id), None)
+                if record is None or expected_record is not None and record is not expected_record:
                     return "not_found"
-                if record.get("status") != "pending" or reservation_id in self._inflight:
-                    return "not_pending"
-                record["status"] = "canceled"
-                record["updatedAt"] = _utc_now()
-                self._write_locked()
-                return "canceled"
-        return "not_found"
+                trying = (reservation_id in self._inflight
+                          or record.get("status") == "delivering" and "confirm" not in record)
+                if record.get("status") == "pending" and not trying:
+                    record["status"] = "canceled"
+                    record["updatedAt"] = _utc_now()
+                    self._write_locked()
+                    return "canceled"
+            if not trying or time.monotonic() >= until:
+                return "not_pending"
+            time.sleep(0.05)
 
-    def _confirm_fields(self, tab: dict[str, Any], claude_session_id: str | None,
-                        mark: dict[str, Any], since: float, reason: str) -> dict[str, Any]:
-        revision = epoch = None
+    def _confirm_fields(self, tab: dict[str, Any], claude_session_id: str | None, mark: dict[str, Any],
+                        since: float, reason: str, screen: dict[str, Any] | None,
+                        guards: list[str]) -> dict[str, Any]:
+        revision = None
         try:
-            status = self.bridge("status", "--session", tab["sessionId"])
-            revision = status["sessions"][0].get("input_revision")
-            epoch = status["sessions"][0]["view"].get("session_epoch")
+            revision = self.bridge("status", "--session", tab["sessionId"])["sessions"][0].get("input_revision")
         except (BridgeError, LookupError, TypeError, AttributeError):
             pass
         return {"since": since, "path": mark.get("path"), "offset": mark.get("offset") or 0,
                 "claudeSessionId": claude_session_id, "terminalSessionId": tab["sessionId"],
                 "inputRevision": revision if type(revision) is int else None,
-                "sessionEpoch": epoch if type(epoch) is int else None,
+                "sessionEpoch": dict(zip(guards[::2], guards[1::2])).get("--expect-epoch"),
+                "draftAside": tab["sessionId"] in _DRAFTS_ASIDE or screen is not None and (
+                    claude_composer_holds_draft(screen) or _draft_noticed_aside(screen)),
                 "enterRetried": False, "firstReason": reason}
 
     def _start_confirm(self, session_id: str, text: str, confirm: dict[str, Any]) -> dict[str, Any]:
@@ -12523,6 +13061,7 @@ class ReservationService:
         with self._lock:
             self._records.append(record)
             self._write_locked()
+        self._wake.set()
         return dict(record)
 
     def _confirm_outcome(self, snapshot: dict[str, Any]) -> tuple[str | None, str | None]:
@@ -12534,29 +13073,42 @@ class ReservationService:
         if evidence == "seen":
             return "delivered", None
         elapsed = self.confirm_clock() - since
-        if elapsed < SEND_CONFIRM_ENTER_AFTER_SECONDS:
+        owed = confirm.get("firstReason") == ENTER_TURNED_AWAY and elapsed < SEND_CONFIRM_ENTER_AFTER_SECONDS
+        if elapsed < SEND_CONFIRM_ENTER_AFTER_SECONDS and (not owed or confirm.get("enterRetried")):
             return None, None
         tab = {"sessionId": confirm.get("terminalSessionId")}
+        ready, expectations = owed, []
         try:
+            if owed:  # before the screen: whatever is written to the seat after that turns the Enter away
+                _, expectations = _selection_expectations(tab, self.bridge)
             screen = read_claude_input_screen(tab, self.bridge)
-        except (BridgeError, TypeError):
+        except (BridgeError, SelectionError, TypeError):
             screen = None
         draft = _claude_current_composer_text(screen) if screen is not None else None
         holds = _composer_holds_send(draft, text)
-        if (holds and not confirm.get("enterRetried") and confirm.get("inputRevision") is not None
-                and confirm.get("sessionEpoch") is not None):
+        if holds and confirm.get("draftAside"):  # which may read like the message, and is back once that went in
+            composer = _claude_composer(tab["sessionId"], self.bridge)
+            holds = composer is not None and composer.stashed is not False
+        if holds and not confirm.get("enterRetried"):
             # Only Enter, once, and only while the input line shows this very send,
             # nobody has typed since it was written (the input count and the seat's
             # start are unchanged) and the seat is idle: the Codex rule of 2026-09-13
-            # for a body that landed while its Enter was lost.
-            self._mark_enter_retried(snapshot["id"])
+            # for a body that landed while its Enter was lost. An owed one is the first:
+            # a seat on a turn takes it as well, it may be turned away once more, and it is
+            # enough that nobody has written for a while: Enter on the PC has done its work then.
             try:
-                idle, expectations = delivery_state(tab, self.bridge)
+                if not owed:
+                    self._mark_enter_retried(snapshot["id"])
+                    ready, expectations = delivery_state(tab, self.bridge)
                 current = dict(zip(expectations[::2], expectations[1::2]))
-                if (idle and current.get("--expect-input-revision") == str(confirm["inputRevision"])
-                        and current.get("--expect-epoch") == str(confirm["sessionEpoch"])):
-                    self.bridge("send", "--session", tab["sessionId"], "--key", "enter", *expectations)
-            except BridgeError:
+                if ready and current.get("--expect-epoch") == str(confirm.get("sessionEpoch")) and (
+                        current.get("--expect-input-revision") == str(confirm.get("inputRevision"))
+                        or owed and _quiet_seconds(tab["sessionId"], expectations) >= SEAT_SETTLED_SECONDS):
+                    self._mark_enter_retried(snapshot["id"])  # first: the answer may never come
+                    reply = _guarded_bridge_reply(self.bridge, tab["sessionId"], "--key", "enter", *expectations)
+                    if owed and _refused_unwritten(reply):
+                        self._mark_enter_retried(snapshot["id"], False)
+            except (BridgeError, SelectionError):
                 pass
             return None, None
         if elapsed < SEND_CONFIRM_LIMIT_SECONDS:
@@ -12569,11 +13121,11 @@ class ReservationService:
             return "failed", "notDelivered"
         return "failed", "delivery not confirmed"
 
-    def _mark_enter_retried(self, reservation_id: str) -> None:
+    def _mark_enter_retried(self, reservation_id: str, retried: bool = True) -> None:
         with self._lock:
             for record in self._records:
                 if record.get("id") == reservation_id and isinstance(record.get("confirm"), dict):
-                    record["confirm"]["enterRetried"] = True
+                    record["confirm"]["enterRetried"] = retried
                     self._write_locked()
                     return
 
@@ -12651,15 +13203,18 @@ class ReservationService:
                        for row in self._records)
 
     def submit(self, session_id: str, text: str) -> dict[str, Any]:
-        """Send, reading the seat again when mycmux refused a stale write unwritten."""
+        """Send, reading the seat again when nothing could be written to it as it was read."""
+        deadline = time.monotonic() + SEND_STALE_SECONDS
         for attempt in range(SEND_STALE_RETRIES + 1):
             result = self._submit_once(session_id, text)
             if result.get("reason") != GUARD_STALE_DELIVERY:
                 return result
-            if attempt < SEND_STALE_RETRIES:
-                time.sleep(SEND_STALE_RETRY_PAUSE_SECONDS)
-        # Still refused: nothing was written, so the phone may send it again.
-        return {**result, "reason": "enter delivery was not confirmed", "code": "enterUnconfirmed"}
+            if attempt == SEND_STALE_RETRIES or time.monotonic() >= deadline:
+                break
+            time.sleep(SEND_STALE_RETRY_PAUSE_SECONDS)
+        # Nothing was written, so it can wait: the worker reads the seat again in a few seconds.
+        with self._session_lock(session_id):
+            return self._keep(session_id, text, "statusUnreadable")
 
     def _submit_once(self, session_id: str, text: str) -> dict[str, Any]:
         """Send now unless the seat is asking a person something.
@@ -12675,9 +13230,7 @@ class ReservationService:
         """
         with self._session_lock(session_id):
             if self._confirming_for(session_id):
-                record = self.reserve(session_id, text, reserve_reason="awaitingPrevious")
-                return {"result": "reserved", "id": record["id"], "seat": "busy",
-                        "reason": "awaitingPrevious"}
+                return self._keep(session_id, text, "awaitingPrevious")
             answer_attention = False
             status = None
 
@@ -12726,22 +13279,22 @@ class ReservationService:
                         reserve_reason = ("seatNotRunning" if shell_prompt_visible(screen)
                                           else "statusUnreadable")
                     elif (state in {"idle", "working"} and not answer_attention
-                            and claude_composer_holds_draft(screen)):
+                            and claude_composer_holds_draft(screen)
+                            and _draft_to_put_aside(tab, self.bridge, screen) is None):
                         # A draft typed on the PC would go out with this message under
-                        # one Enter. Hold it as a queued delivery holds it (seatBusy)
-                        # until the line is empty. The phone used to refuse this itself
-                        # by reading the PC screen twice, which also refused nearly every
-                        # send to a working seat (owner report 2026-12-14).
+                        # one Enter. deliver_to_tab has Claude Code put it aside; one that
+                        # cannot be holds the message as a queued delivery holds it
+                        # (seatBusy) until the line is empty. The phone used to refuse
+                        # this itself by reading the PC screen twice, which also refused
+                        # nearly every send to a working seat (owner report 2026-12-14).
                         state, reserve_reason = "blocked", "seatBusy"
             if state == "blocked" or tab is None:
                 reserve_reason = reserve_reason or "statusUnreadable"
-                record = self.reserve(session_id, text, reserve_reason=reserve_reason)
-                return {"result": "reserved", "id": record["id"], "seat": "busy",
-                        "reason": reserve_reason}
+                if tab is not None and _redraw_claude_screen(tab, self.bridge, reserve_reason, screen):
+                    return {"result": "failed", "reason": GUARD_STALE_DELIVERY, "seat": state}  # submit reads again
+                return self._keep(session_id, text, reserve_reason)
             if self._behind_kept(tab, session_id):
-                record = self.reserve(session_id, text, reserve_reason="awaitingPrevious")
-                return {"result": "reserved", "id": record["id"], "seat": "busy",
-                        "reason": "awaitingPrevious"}
+                return self._keep(session_id, text, "awaitingPrevious")
             mark = claude_transcript_mark(session_id)
             since = self.confirm_clock()
             delivered, reason, _screen = deliver_to_tab(
@@ -12760,9 +13313,9 @@ class ReservationService:
                     result["opened"] = opened
                 return result
             reason = reason or "delivery failed"
-            if reason in SEND_CONFIRM_REASONS and not answer_attention:
+            if reason in SEND_CONFIRM_REASONS:
                 record = self._start_confirm(
-                    session_id, text, self._confirm_fields(tab, session_id, mark, since, reason))
+                    session_id, text, self._confirm_fields(tab, session_id, mark, since, reason, screen, expectations))
                 return {"result": "reserved", "id": record["id"], "seat": state, "reason": "confirming"}
             code = {
                 "bridgeUnavailable": "bridgeUnavailable",
@@ -13137,8 +13690,8 @@ class ReservationService:
             return {"result": "delivered"}
         return {"result": "reserved", "id": row["id"], "seat": "busy", "reason": row.get("reserveReason")}
 
-    def _deliver_held_agy(self, snapshot):
-        """Deliver a kept message, or leave it waiting (None)."""
+    def _deliver_held_agy(self, snapshot, *, between=False):
+        """Deliver a kept message, or leave it waiting (None). `between`: see worker_once."""
         reservation_id, session_id = snapshot["id"], snapshot["sessionId"]
         process = snapshot.get("agentProcess")
         claimed = False
@@ -13174,6 +13727,8 @@ class ReservationService:
                 self._record_wait(reservation_id, "bridgeUnavailable")
                 return None
             elif exc.reason in {"agyConversationChanged", "sendUnavailableShell"}:
+                if between:
+                    return None
                 # One reading can catch the seat between two states. Three in a row cannot.
                 missed = self._stale_observations.get(reservation_id, 0) + 1
                 self._stale_observations[reservation_id] = missed
@@ -13507,11 +14062,21 @@ class ReservationService:
             return next(iter(live.values())), None
         return None, ("seat ambiguous (stale tab)" if live else "seat not running (stale tab)")
 
-    def worker_once(self) -> list[dict[str, Any]]:
+    def worker_once(self, *, between: bool = False) -> list[dict[str, Any]]:
+        """Give the seats what they can take now.
+
+        `between`: a look in between two full passes, at nothing but the seats that are starting. It only delivers.
+        That a seat is gone is for readings that lie a full pass apart to say.
+        """
         with self._lock:
             self._recover_loaded()  # only this thread delivers, so one still marked was cut off by an error
         self.cleanup()
-        confirmed = self._confirm_pass()
+        confirmed = [] if between else self._confirm_pass()
+        for terminal_session_id, aside in () if between else list(_DRAFTS_ASIDE.items()):
+            session_id = _claude_session_id(aside.tab) or terminal_session_id
+            with self._session_lock(session_id):  # a message kept for the seat needs the empty line
+                _bring_draft_back(aside.tab, self.bridge,
+                                  press=self._kept({session_id, terminal_session_id}, "claude") is None)
         with self._lock:
             pending = [
                 dict(row)
@@ -13528,6 +14093,10 @@ class ReservationService:
             self._wait_check_times = {
                 key: value for key, value in self._wait_check_times.items() if key in pending_ids
             }
+        if between:
+            # With what was kept for such a seat before: it goes in first, however long ago that was.
+            starting = self._starting()
+            pending = [row for row in pending if row.get("sessionId") in starting]
         updates = []
         launch_sessions = set()
         for snapshot in pending:
@@ -13542,7 +14111,7 @@ class ReservationService:
                     if snapshot.get("agent") == "agy" or launch_agent == "agy":
                         if session_id not in launch_sessions:  # in order, one per pass
                             launch_sessions.add(session_id)
-                            update = self._deliver_held_agy(snapshot)
+                            update = self._deliver_held_agy(snapshot, between=between)
                             if update is not None:
                                 updates.append(update)
                         continue
@@ -13564,13 +14133,16 @@ class ReservationService:
                             if (tab is None or _other_cli(tab, launch_agent) or _started_after(tab, snapshot)
                                     or _never_started(tab, snapshot)):
                                 raise BridgeError("sessionNotAllowed")
-                            self._stale_observations.pop(reservation_id, None)
                             agent_id = (_claude_session_id(tab) if launch_agent == "claude"
                                         else tab.get("agentSessionId"))
-                            if ((launch_agent == "claude" and not _bridge_identifier(agent_id))
-                                    or tab_agent(tab) != launch_agent
-                                    or tab.get("processStatusReason") == "no_live_pty_session"):
-                                self._record_wait(reservation_id, "seatStarting")
+                            starts = ((launch_agent == "claude" and not _bridge_identifier(agent_id))
+                                      or tab_agent(tab) != launch_agent
+                                      or tab.get("processStatusReason") == "no_live_pty_session")
+                            if starts or self._kept({session_id, agent_id} - {None}, agent, tab.get("agentSessionId"),
+                                                    before=reservation_id):
+                                # Or behind one kept under the id of its conversation.
+                                self._stale_observations.pop(reservation_id, None)
+                                self._record_wait(reservation_id, "seatStarting" if starts else "awaitingPrevious")
                                 continue
                             if use_codex_send:
                                 tab, is_ready = self._terminal_ready(tab, {})
@@ -13583,6 +14155,7 @@ class ReservationService:
                                     reservation_delivery_gate(tab, self.bridge))
                                 if len(expectations) != 8:
                                     is_ready = False
+                            self._stale_observations.pop(reservation_id, None)
                         elif is_terminal:
                             target = {"sessionId": session_id, "id": snapshot.get("tabId"),
                                       "agentSessionId": snapshot.get("agentSessionId")}
@@ -13621,6 +14194,8 @@ class ReservationService:
                                 tab, stale_reason = self._rebind_stale_reservation(
                                     tab, tabs, include_current=len(candidates) > 1)
                                 if tab is None:
+                                    if between:
+                                        continue
                                     count = self._stale_observations.get(reservation_id, 0) + 1
                                     self._stale_observations[reservation_id] = count
                                     if count >= 3:
@@ -13634,18 +14209,22 @@ class ReservationService:
                                     reservation_delivery_gate(tab, self.bridge))
                             self._stale_observations.pop(reservation_id, None)
                     except BridgeError as exc:
-                        if not is_terminal:
+                        if between and exc.code == "sessionNotAllowed":
+                            continue
+                        starts = not is_terminal and self._seat_starts(snapshot)
+                        if not is_terminal and not starts:
                             self._stale_observations.pop(reservation_id, None)
                         if exc.code != "sessionNotAllowed":
                             if not is_terminal or launch_agent:
                                 self._record_wait(reservation_id, "bridgeUnavailable")
                             continue
-                        if is_terminal:
-                            # One reading can miss the tab, or catch it under another name. Three cannot.
+                        if is_terminal or starts:
+                            # One reading can miss the tab, or catch it under another name. Three cannot. The seat
+                            # of a talk is without its conversation's id for a moment as it starts (2026-12-24).
                             missed = self._stale_observations.get(reservation_id, 0) + 1
                             self._stale_observations[reservation_id] = missed
                             if missed < 3:
-                                if launch_agent:
+                                if launch_agent or starts:
                                     self._record_wait(reservation_id, "seatStarting")
                                 continue
                         failed = self._fail_pending(
@@ -13653,6 +14232,12 @@ class ReservationService:
                         if failed is not None:
                             updates.append(failed)
                         continue
+                    if is_ready and not use_codex_send and (
+                            _draft_is_moving(tab["sessionId"], expectations) or claude_composer_holds_draft(screen)
+                            and _quiet_seconds(tab["sessionId"], expectations) < SEAT_SETTLED_SECONDS):
+                        # Somebody may be typing it, as after a question that was answered on the PC: the draft is
+                        # put aside once it was left alone from one pass to the next.
+                        is_ready, wait_reason = False, "seatBusy"
                     if not is_ready:
                         if (not is_terminal or launch_agent or snapshot.get("reserveReason")
                                 or wait_reason != "seatWorking"):
@@ -13712,12 +14297,18 @@ class ReservationService:
                             # Refused before any byte was written: wait for the next pass,
                             # which reads the seat again, instead of failing the send.
                             self._unclaim_locked(current)
+                            if self._seat_starts(current):
+                                # mycmux takes no message until it knows whose the terminal is, some seconds after
+                                # the input line is drawn. That is no draft in the way ("seatBusy").
+                                current["reserveReason"] = "seatStarting"
                             self._write_locked()
                             continue
-                        if (not delivered and claude_id is not None and not answer_attention
+                        if (not delivered and claude_id is not None
                                 and (reason or "delivery failed") in SEND_CONFIRM_REASONS):
                             # Written, maybe taken late: confirm from the transcript, never resend.
-                            current["confirm"] = self._confirm_fields(tab, claude_id, mark, since, reason)
+                            current["reserveReason"] = "confirming"
+                            current["confirm"] = self._confirm_fields(
+                                tab, claude_id, mark, since, reason, screen, expectations)
                             self._write_locked()
                             continue
                         current["status"] = "delivered" if delivered else "failed"
@@ -13733,15 +14324,26 @@ class ReservationService:
         return confirmed + updates
 
     def _worker_loop(self) -> None:
-        while not self._stop.wait(min(self.interval_seconds, SEND_CONFIRM_POLL_SECONDS)
-                                  if self.has_confirming() else self.interval_seconds):
-            try:
-                self.worker_once()
-            except Exception:
+        passed = time.monotonic()
+        while True:
+            self._wake.clear()
+            if self._stop.is_set():
+                return
+            every = min(self.interval_seconds, SEND_CONFIRM_POLL_SECONDS) if self.has_confirming() else self.interval_seconds
+            rest = max(0.0, passed + every - time.monotonic())
+            between = rest > STARTING_POLL_SECONDS and bool(self._starting())
+            if self._wake.wait(STARTING_POLL_SECONDS if between else rest):
                 continue
+            try:
+                self.worker_once(between=between)
+            except Exception:
+                pass
+            if not between:
+                passed = time.monotonic()
 
     def stop(self) -> None:
         self._stop.set()
+        self._wake.set()
         if self._thread is not None:
             self._thread.join(timeout=2)
             self._thread = None
@@ -17086,27 +17688,33 @@ class PocketHandler(BaseHTTPRequestHandler):
                         response["pane"].update(_agy_tab_fields(observed))
                 if page is None:
                     talk_stage = "terminal_read"
+                    not_yet = _not_started_yet(tab, launched_at)
                     ended_body = {
                         "error": "seatEnded", "reason": "noTranscriptNoScreen",
                         "message": "\u3053\u306e\u5e2d\u306f\u7d42\u4e86\u3057\u3066\u3044\u3066\u3001\u4f1a\u8a71\u306e\u8a18\u9332\u3082\u753b\u9762\u3082\u6b8b\u3063\u3066\u3044\u307e\u305b\u3093\u3002",
                         "title": response["title"], "agent": response["agent"],
                     }
-                    if tab.get("processStatusReason") == "no_live_pty_session":
+                    blank = {"terminalSessionId": tab.get("sessionId"), "lines": []}
+                    if tab.get("processStatusReason") == "no_live_pty_session" and not not_yet:
                         talk_error(410, ended_body, "terminal_read")
                         return
                     try:
-                        terminal = read_tab_terminal_payload(tab, self.server.bridge)
+                        terminal = (blank if tab.get("processStatusReason") == "no_live_pty_session"
+                                    else read_tab_terminal_payload(tab, self.server.bridge))
                     except BridgeError as exc:
-                        _log_server_error(f"bridge_api {exc.detail}")
-                        if exc.detail == "terminalBufferMissing":
-                            talk_error(410, ended_body, "terminal_read", exc.diagnostic or exc.detail)
+                        if exc.detail == "terminalBufferMissing" and not_yet:
+                            terminal = blank
                         else:
-                            reason = exc.detail if exc.detail in {
-                                "bridgeBusy", "bridgeTimeout", "terminalReadUnavailable",
-                            } else "terminalReadFailed"
-                            talk_error(503, {"error": "bridgeUnavailable", "reason": reason},
-                                       "terminal_read", exc.diagnostic or exc.detail, retry=True)
-                        return
+                            _log_server_error(f"bridge_api {exc.detail}")
+                            if exc.detail == "terminalBufferMissing":
+                                talk_error(410, ended_body, "terminal_read", exc.diagnostic or exc.detail)
+                            else:
+                                reason = exc.detail if exc.detail in {
+                                    "bridgeBusy", "bridgeTimeout", "terminalReadUnavailable",
+                                } else "terminalReadFailed"
+                                talk_error(503, {"error": "bridgeUnavailable", "reason": reason},
+                                           "terminal_read", exc.diagnostic or exc.detail, retry=True)
+                            return
                     response.update(
                         {
                             "events": [],

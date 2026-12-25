@@ -163,8 +163,8 @@ def composer_cells(shot: dict[str, Any]) -> Composer | None:
 
     A hidden cursor counts where it stands. Claude Code hides it until it has its settings from the service, and
     where those are turned off, and draws its own in that place: a cell in reverse video, the first letter of its own
-    words included. While the box does not take what is typed the cursor goes to the left edge, under the box
-    (both seen in Claude Code 2.1.358 on 2026-12-25).
+    words included. It hides the cursor once, at its start, so a copy made from the end of a long seat shows both.
+    A list under the box that takes the keys has the cursor at the left edge (Claude Code 2.1.358, 2026-12-25).
     """
     rows, cursor, height, columns = shot.get("lines"), shot.get("cursor"), shot.get("rows"), shot.get("cols")
     if (not isinstance(rows, list) or not isinstance(cursor, dict)
@@ -188,8 +188,7 @@ def composer_cells(shot: dict[str, Any]) -> Composer | None:
     elif not texts[top + 1].lstrip().startswith("\u276f"):
         return None
     sign, *typed = runs
-    hidden = cursor.get("visible") is False
-    if hidden and cursor["col"] < sign[0] + 2:
+    if cursor.get("visible") is False and cursor["col"] < sign[0] + 2:
         return None
     beside = sign[2].strip()[1:]
     letters = "".join("".join(text.split()) for text in (beside, *(run[2] for run in typed)))
@@ -198,10 +197,17 @@ def composer_cells(shot: dict[str, Any]) -> Composer | None:
     return Composer(
         letters,
         placeholder=(not beside.strip() and any(run[5] & _FAINT for run in typed)
-                     and all(run[5] & _FAINT or hidden and run[5] & _REVERSE and run[0] == cursor["col"] for run in typed)
+                     and all(run[5] & _FAINT or run[5] & _REVERSE and run[0] == cursor["col"] for run in typed)
                      and at == top + 1 and cursor["col"] == sign[0] + 2),
         stashed=_another_draft_waits(rows[:top], columns,
                                      " ".join(run[2] for row in rows[top + 1:bottom] for run in row)))
+
+
+def own_cursor(shot: dict[str, Any]) -> bool:
+    """Whether a hidden cursor can stand in the input line: on the one Claude Code draws, or where the copy of the
+    screen shows nothing. On a page such as /tasks it stands on the sign of the chosen row."""
+    col, row = shot["cursor"]["col"], shot["lines"][-shot["rows"]:][shot["cursor"]["row"]]
+    return all(run[5] & _REVERSE for run in row if run[2].strip() and run[0] <= col < run[0] + run[1] * len(run[2]))
 
 
 def is_working(lines: list[str]) -> bool:

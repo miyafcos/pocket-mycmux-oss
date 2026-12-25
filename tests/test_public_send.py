@@ -19,11 +19,13 @@ def cells(col, text, flags=0):
 
 
 class Terminal:
-    def __init__(self, draft="", suggestion="", drawn=True, own_cursor=False, elsewhere=False, lost=False):
+    def __init__(self, draft="", suggestion="", drawn=True, own_cursor=False, elsewhere=None, lost=False, page=None, long=False):
         self.draft, self.suggestion, self.drawn = draft, suggestion, drawn
         self.own_cursor = own_cursor  # Claude Code hides the terminal's cursor and draws one itself
-        self.elsewhere = elsewhere  # what is typed does not go into the input line
+        self.elsewhere = elsewhere  # where the cursor is while the input line does not take what is typed
         self.lost = lost  # the input line is missing from mycmux's copy of the screen
+        self.page = page  # what stands under the hidden cursor of a page in place of the input line
+        self.long = long  # the end of a long seat, which no longer tells that the cursor was hidden
         self.aside, self.messages, self.stashes, self.redraws, self.revision = None, [], 0, 0, 7
 
     def rows(self):
@@ -34,6 +36,8 @@ class Terminal:
             shown = ([cells(2, self.suggestion[0], REVERSE), cells(3, self.suggestion[1:], FAINT)] if self.suggestion and not self.draft
                      else [*shown, cells(2 + len(self.draft), " ", REVERSE)])
         box = [[cells(0, RULE)], [cells(0, "\u276f"), *shown], [cells(0, RULE)]]
+        if self.page:
+            box = [[cells(0, "\u2594" * 80)], [cells(2, *self.page), cells(4, "Earlier in this session (0)")], [cells(2, "esc to close")]]
         return [[cells(0, "\u25cf An answer.")], [], [cells(65, "draft stashed")] if self.aside else [],
                 *([[], [], []] if self.lost else box), [cells(0, "-- INSERT -- auto mode on")]]
 
@@ -49,9 +53,9 @@ class Terminal:
             texts = [" ".join(cell[2] for cell in row) for row in self.rows()]
             return {"sessionId": "pty-s", "lines": [text for text in texts if text]}
         if command == "screen":
-            cursor = {"col": 0, "row": 6} if self.elsewhere else {"col": 2 + len(self.draft), "row": 4}
+            col, row = self.elsewhere or (2 + len(self.draft), 4)
             return {"sessionId": "pty-s", "cols": 80, "rows": len(self.rows()), "lines": self.rows(),
-                    "cursor": {**cursor, "visible": not (self.own_cursor or self.elsewhere)}}
+                    "cursor": {"col": col, "row": row, "visible": self.long or not (self.own_cursor or self.elsewhere or self.page)}}
         assert command == "send" and args[:2] == ("--session", "pty-s"), (command, args)
         assert args[-2:] == ("--expect-input-revision", str(self.revision))
         text = args[2].removeprefix("--text=")
@@ -93,9 +97,9 @@ def serve(tmp_path, monkeypatch):
         service.stop()
 
 
-@pytest.mark.parametrize("own_cursor", [False, True])
-def test_the_guess_of_the_next_message_is_not_a_draft(serve, own_cursor):
-    terminal = Terminal(suggestion="a guess of what comes next", own_cursor=own_cursor)
+@pytest.mark.parametrize("own_cursor,long", [(False, False), (True, False), (True, True)])
+def test_the_guess_of_the_next_message_is_not_a_draft(serve, own_cursor, long):
+    terminal = Terminal(suggestion="a guess of what comes next", own_cursor=own_cursor, long=long)
     assert serve(terminal).submit("claude-s", "from the phone")["result"] == "delivered"
     assert terminal.messages == ["from the phone"] and terminal.stashes == 0
 
@@ -120,10 +124,17 @@ def test_the_first_message_waits_until_a_new_seat_has_drawn_its_input_line(serve
 
 
 @pytest.mark.parametrize("own_cursor", [False, True])
-def test_no_key_is_pressed_on_a_draft_while_something_else_takes_the_keys(serve, own_cursor):
-    terminal = Terminal(DRAFT, own_cursor=own_cursor, elsewhere=True)
+@pytest.mark.parametrize("elsewhere", [(0, 6), (0, 4)])
+def test_no_key_is_pressed_on_a_draft_while_something_else_takes_the_keys(serve, own_cursor, elsewhere):
+    terminal = Terminal(DRAFT, own_cursor=own_cursor, elsewhere=elsewhere)
     assert serve(terminal).submit("claude-s", "from the phone")["result"] == "reserved"
     assert (terminal.messages, terminal.stashes, terminal.redraws, terminal.draft) == ([], 0, 0, DRAFT)
+
+
+def test_no_key_is_pressed_on_a_page_that_takes_the_place_of_the_input_line(serve):
+    terminal = Terminal(page=("\u276f",))  # /tasks
+    assert serve(terminal).submit("claude-s", "from the phone")["result"] == "reserved"
+    assert (terminal.messages, terminal.stashes, terminal.redraws) == ([], 0, 0)
 
 
 @pytest.mark.parametrize("own_cursor", [False, True])

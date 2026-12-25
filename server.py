@@ -4823,10 +4823,11 @@ def _codex_free(state: dict[str, Any], tab: dict[str, Any], snapshot: Any, *, fo
 
 
 def _screen_cursor(
-    session_id: str, bridge: Callable[..., Any], *, hidden_too: bool = False,
+    session_id: str, bridge: Callable[..., Any], *, own_too: bool = False,
 ) -> tuple[int, int] | None:
-    """The column of the terminal's cursor, -1 while it is hidden unless `hidden_too`, and how many rows are under it.
-    None when that cannot be told, as in a pane somebody scrolled up."""
+    """The column of the terminal's cursor, -1 while it is hidden, and how many rows are under it. None when that
+    cannot be told, as in a pane somebody scrolled up. `own_too`: a hidden one counts where picker_screen.own_cursor
+    lets it."""
     try:
         shot = bridge("screen", "--session", session_id)
     except BridgeError:
@@ -4835,7 +4836,10 @@ def _screen_cursor(
     if not isinstance(cursor, dict) or any(
             type(number) is not int for number in (cursor.get("col"), cursor.get("row"), shot.get("rows"))):
         return None
-    shown = hidden_too or cursor.get("visible") is not False
+    shown = cursor.get("visible") is not False
+    if own_too and not shown:
+        with contextlib.suppress(LookupError, TypeError):
+            shown = picker_screen.own_cursor(shot)
     return cursor["col"] if shown else -1, shot["rows"] - 1 - cursor["row"]
 
 
@@ -12219,9 +12223,9 @@ def _redraw_claude_screen(
                 or not _claude_runs(tab, snapshot)):
             return False
         _guard_selection(tab, bridge, screen)
-        # A question or a page over the input line sends the cursor to the left edge. In a line only missing from the
-        # copy it stands, shown or hidden (see picker_screen.composer_cells).
-        cursor = _screen_cursor(session_id, bridge, hidden_too=True)
+        # A question or a page over the input line hides the cursor. In a line only missing from the copy it stands,
+        # shown or drawn by Claude Code itself (see picker_screen.composer_cells).
+        cursor = _screen_cursor(session_id, bridge, own_too=True)
         if (cursor is None or cursor[0] < EMPTY_INPUT_COLUMN
                 or not _press_claude_key(tab, bridge, CLAUDE_REDRAW_KEY, expectations)):
             return False
